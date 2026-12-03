@@ -117401,7 +117401,7 @@ function addRequestID(value, response) {
 //# sourceMappingURL=parse.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/version.mjs
 /** Version of the installed OpenAI SDK package. */
-const openai_version_VERSION = '7.65.0'; // x-release-please-version
+const openai_version_VERSION = '7.66.0'; // x-release-please-version
 //# sourceMappingURL=version.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/internal/detect-platform.mjs
 
@@ -118964,7 +118964,7 @@ class WorkloadIdentityAuth {
         });
         if (!response.ok) {
             const errorText = await response.text();
-            let body = undefined;
+            let body;
             try {
                 body = JSON.parse(errorText);
             }
@@ -136916,10 +136916,18 @@ function output_items_resolveResourceRequestOptions(options, buildOptions) {
 }
 /**
  * Manage and run evals in the OpenAI platform.
+ *
+ * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
  */
 class OutputItems extends resource_APIResource {
     /**
      * Get an evaluation run output item by ID.
+     *
+     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
+     * 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     retrieve(outputItemID, params, options) {
         const { eval_id, run_id } = params;
@@ -136927,6 +136935,12 @@ class OutputItems extends resource_APIResource {
     }
     /**
      * Get a list of output items for an evaluation run.
+     *
+     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
+     * 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     list(runID, params, options) {
         const { eval_id, ...query } = params;
@@ -137003,6 +137017,8 @@ function runs_runs_normalizeRequestOptionsForQuery(value, queryKeys, options) {
 }
 /**
  * Manage and run evals in the OpenAI platform.
+ *
+ * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
  */
 class runs_Runs extends resource_APIResource {
     constructor() {
@@ -137013,6 +137029,12 @@ class runs_Runs extends resource_APIResource {
      * Kicks off a new run for a given evaluation, specifying the data source, and what
      * model configuration to use to test. The datasource will be validated against the
      * schema specified in the config of the evaluation.
+     *
+     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
+     * 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     create(evalID, body, options) {
         return this._client.post(utils_path_path `/evals/${evalID}/runs`, runs_runs_resolveResourceRequestOptions(options, (options) => ({
@@ -137023,6 +137045,12 @@ class runs_Runs extends resource_APIResource {
     }
     /**
      * Get an evaluation run by ID.
+     *
+     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
+     * 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     retrieve(runID, params, options) {
         const { eval_id } = params;
@@ -137043,6 +137071,12 @@ class runs_Runs extends resource_APIResource {
     }
     /**
      * Delete an eval run.
+     *
+     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
+     * 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     delete(runID, params, options) {
         const { eval_id } = params;
@@ -137050,6 +137084,12 @@ class runs_Runs extends resource_APIResource {
     }
     /**
      * Cancel an ongoing evaluation run.
+     *
+     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
+     * 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     cancel(runID, params, options) {
         const { eval_id } = params;
@@ -137123,6 +137163,8 @@ function evals_normalizeRequestOptionsForQuery(value, queryKeys, options) {
 }
 /**
  * Manage and run evals in the OpenAI platform.
+ *
+ * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
  */
 class Evals extends resource_APIResource {
     constructor() {
@@ -137136,6 +137178,12 @@ class Evals extends resource_APIResource {
      * creating an evaluation, you can run it on different models and model parameters.
      * We support several types of graders and datasources. For more information, see
      * the [Evals guide](https://developers.openai.com/api/docs/guides/evals).
+     *
+     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
+     * 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     create(body, options) {
         return this._client.post('/evals', evals_resolveResourceRequestOptions(options, (options) => ({
@@ -137146,12 +137194,24 @@ class Evals extends resource_APIResource {
     }
     /**
      * Get an evaluation by ID.
+     *
+     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
+     * 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     retrieve(evalID, options) {
         return this._client.get(utils_path_path `/evals/${evalID}`, evals_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
     }
     /**
      * Update certain properties of an evaluation.
+     *
+     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
+     * 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     update(evalID, body, options) {
         return this._client.post(utils_path_path `/evals/${evalID}`, evals_resolveResourceRequestOptions(options, (options) => ({
@@ -137175,6 +137235,12 @@ class Evals extends resource_APIResource {
     }
     /**
      * Delete an evaluation.
+     *
+     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
+     * 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     delete(evalID, options) {
         return this._client.delete(utils_path_path `/evals/${evalID}`, evals_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
@@ -143460,6 +143526,8 @@ class OpenAI {
         this.conversations = new Conversations(this);
         /**
          * Manage and run evals in the OpenAI platform.
+         *
+         * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
          */
         this.evals = new Evals(this);
         this.containers = new Containers(this);
