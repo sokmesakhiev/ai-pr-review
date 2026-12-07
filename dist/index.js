@@ -117401,7 +117401,7 @@ function addRequestID(value, response) {
 //# sourceMappingURL=parse.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/version.mjs
 /** Version of the installed OpenAI SDK package. */
-const openai_version_VERSION = '7.66.0'; // x-release-please-version
+const openai_version_VERSION = '7.69.0'; // x-release-please-version
 //# sourceMappingURL=version.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/internal/detect-platform.mjs
 
@@ -127605,6 +127605,206 @@ class Groups extends resource_APIResource {
 Groups.Users = groups_users_Users;
 Groups.Roles = roles_Roles;
 //# sourceMappingURL=groups.mjs.map
+;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/organization/health/alert-rules.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+
+
+function alert_rules_resolveResourceRequestOptions(options, buildOptions) {
+    return Promise.resolve(options).then(buildOptions);
+}
+// Recognizable options across SDK runtime versions. Keep this independent of
+// private RequestOptions fields so older handwritten runtimes still compile.
+const alert_rules_normalizeRequestOptionsForQueryKeys = new Set([
+    'method',
+    'path',
+    'query',
+    'body',
+    'headers',
+    'maxRetries',
+    'stream',
+    'timeout',
+    'httpAgent',
+    'fetchOptions',
+    'signal',
+    'idempotencyKey',
+    'defaultBaseURL',
+    '__metadata',
+    '__binaryRequest',
+    '__binaryResponse',
+    '__streamClass',
+    '__streamMode',
+    '__security',
+    '__synthesizeEventData',
+]);
+function alert_rules_normalizeRequestOptionsForQuery(value, queryKeys, options) {
+    if (typeof value !== 'object' || value === null)
+        return undefined;
+    // Optional never fields can still be explicitly undefined unless consumers
+    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
+    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
+    const keys = entries.map(([key]) => key);
+    const requestOnly = keys.some((key) => alert_rules_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
+    if (!requestOnly)
+        return undefined;
+    // Declared query fields, including stream, must use the query argument.
+    // Mixing them with request-only options is ambiguous and could change the return type.
+    if (options !== undefined ||
+        keys.some((key) => !alert_rules_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
+        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
+    }
+    // The query position must not gain authority to change the request destination
+    // or transport. Those overrides require the explicit request options argument.
+    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
+        throw new TypeError('Pass transport overrides in the explicit request options argument.');
+    }
+    // Copy only the validated fields. Spreading value would reintroduce undefined
+    // transport overrides, and deleting them would mutate the caller's object.
+    return Object.fromEntries(entries.map(([key, descriptor]) => {
+        if ('value' in descriptor)
+            return [key, descriptor.value];
+        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
+    }));
+}
+class AlertRules extends resource_APIResource {
+    /**
+     * Create an organization-owned health alert rule.
+     *
+     * @example
+     * ```ts
+     * const healthAlertRule =
+     *   await client.admin.organization.health.alertRules.create({
+     *     condition: {
+     *       threshold: 0,
+     *       window_seconds: 300,
+     *       type: 'error_rate',
+     *     },
+     *     name: 'x',
+     *   });
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/organization/health/alert_rules', alert_rules_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Retrieve the current configuration of an organization-owned health alert rule.
+     *
+     * @example
+     * ```ts
+     * const healthAlertRule =
+     *   await client.admin.organization.health.alertRules.retrieve(
+     *     'alertrule_ecc2efdd09bd231a9ad9bd2aada37aa7',
+     *   );
+     * ```
+     */
+    retrieve(alertRuleID, options) {
+        return this._client.get(utils_path_path `/organization/health/alert_rules/${alertRuleID}`, alert_rules_resolveResourceRequestOptions(options, (options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Update an organization-owned health alert rule using its current version.
+     * Omitted fields are preserved.
+     *
+     * @example
+     * ```ts
+     * const healthAlertRule =
+     *   await client.admin.organization.health.alertRules.update(
+     *     'alertrule_ecc2efdd09bd231a9ad9bd2aada37aa7',
+     *     { expected_version: 1 },
+     *   );
+     * ```
+     */
+    update(alertRuleID, body, options) {
+        return this._client.post(utils_path_path `/organization/health/alert_rules/${alertRuleID}`, alert_rules_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    list(query = {}, options) {
+        const normalizeRequestOptionsForQueryOptions = alert_rules_normalizeRequestOptionsForQuery(query, ['enabled', 'limit', 'page', 'type'], options);
+        if (normalizeRequestOptionsForQueryOptions !== undefined) {
+            options = normalizeRequestOptionsForQueryOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList('/organization/health/alert_rules', (pagination_TokenPage), alert_rules_resolveResourceRequestOptions(options, (options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Delete an organization-owned health alert rule using its current version.
+     *
+     * @example
+     * ```ts
+     * const deletedHealthAlertRule =
+     *   await client.admin.organization.health.alertRules.delete(
+     *     'alertrule_ecc2efdd09bd231a9ad9bd2aada37aa7',
+     *     { expected_version: 1 },
+     *   );
+     * ```
+     */
+    delete(alertRuleID, query, options) {
+        return this._client.delete(utils_path_path `/organization/health/alert_rules/${alertRuleID}`, alert_rules_resolveResourceRequestOptions(options, (options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+}
+//# sourceMappingURL=alert-rules.mjs.map
+;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/organization/health/alerts.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+
+function alerts_resolveResourceRequestOptions(options, buildOptions) {
+    return Promise.resolve(options).then(buildOptions);
+}
+class Alerts extends resource_APIResource {
+    /**
+     * Retrieve an immutable trigger or recovery snapshot, retained for 30 days.
+     *
+     * @example
+     * ```ts
+     * const healthAlert =
+     *   await client.admin.organization.health.alerts.retrieve(
+     *     'alert_id',
+     *   );
+     * ```
+     */
+    retrieve(alertID, options) {
+        return this._client.get(utils_path_path `/organization/health/alerts/${alertID}`, alerts_resolveResourceRequestOptions(options, (options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+}
+//# sourceMappingURL=alerts.mjs.map
+;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/organization/health/health.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+
+
+
+
+class Health extends resource_APIResource {
+    constructor() {
+        super(...arguments);
+        this.alerts = new Alerts(this._client);
+        this.alertRules = new AlertRules(this._client);
+    }
+}
+Health.Alerts = Alerts;
+Health.AlertRules = AlertRules;
+//# sourceMappingURL=health.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/organization/projects/api-keys.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
@@ -127687,12 +127887,12 @@ class projects_api_keys_APIKeys extends resource_APIResource {
         })));
     }
     /**
-     * Updates the scopes and/or expiration of an existing API key in the project,
-     * including a service-account-owned key. Requires permission to write project API
-     * keys.
+     * Updates the scopes, expiration, or monthly hard spend limit of an existing
+     * project API key, including keys owned by service accounts. Requires permission
+     * to write project API keys.
      *
-     * Provide at least one of `scopes` or `expires_in_seconds`. Omitted fields stay
-     * unchanged; neither field accepts `null`. Both changes are saved together.
+     * Provide at least one of `scopes`, `expires_in_seconds`, or `spend_limit`.
+     * Omitted fields stay unchanged. Set `spend_limit` to `null` to remove the limit.
      *
      * `scopes` replaces the key's scope restrictions using the same scope identifiers
      * as the dashboard. An empty array means All permissions, subject to the owner's
@@ -128813,6 +129013,217 @@ class groups_Groups extends resource_APIResource {
 }
 groups_Groups.Roles = groups_roles_Roles;
 //# sourceMappingURL=groups.mjs.map
+;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/organization/projects/health/alert-rules.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+
+
+function health_alert_rules_resolveResourceRequestOptions(options, buildOptions) {
+    return Promise.resolve(options).then(buildOptions);
+}
+// Recognizable options across SDK runtime versions. Keep this independent of
+// private RequestOptions fields so older handwritten runtimes still compile.
+const health_alert_rules_normalizeRequestOptionsForQueryKeys = new Set([
+    'method',
+    'path',
+    'query',
+    'body',
+    'headers',
+    'maxRetries',
+    'stream',
+    'timeout',
+    'httpAgent',
+    'fetchOptions',
+    'signal',
+    'idempotencyKey',
+    'defaultBaseURL',
+    '__metadata',
+    '__binaryRequest',
+    '__binaryResponse',
+    '__streamClass',
+    '__streamMode',
+    '__security',
+    '__synthesizeEventData',
+]);
+function health_alert_rules_normalizeRequestOptionsForQuery(value, queryKeys, options) {
+    if (typeof value !== 'object' || value === null)
+        return undefined;
+    // Optional never fields can still be explicitly undefined unless consumers
+    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
+    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
+    const keys = entries.map(([key]) => key);
+    const requestOnly = keys.some((key) => health_alert_rules_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
+    if (!requestOnly)
+        return undefined;
+    // Declared query fields, including stream, must use the query argument.
+    // Mixing them with request-only options is ambiguous and could change the return type.
+    if (options !== undefined ||
+        keys.some((key) => !health_alert_rules_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
+        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
+    }
+    // The query position must not gain authority to change the request destination
+    // or transport. Those overrides require the explicit request options argument.
+    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
+        throw new TypeError('Pass transport overrides in the explicit request options argument.');
+    }
+    // Copy only the validated fields. Spreading value would reintroduce undefined
+    // transport overrides, and deleting them would mutate the caller's object.
+    return Object.fromEntries(entries.map(([key, descriptor]) => {
+        if ('value' in descriptor)
+            return [key, descriptor.value];
+        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
+    }));
+}
+class alert_rules_AlertRules extends resource_APIResource {
+    /**
+     * Create a project-owned health alert rule. Project filters are bound to the URL
+     * project.
+     *
+     * @example
+     * ```ts
+     * const healthAlertRule =
+     *   await client.admin.organization.projects.health.alertRules.create(
+     *     'x',
+     *     {
+     *       condition: {
+     *         threshold: 0,
+     *         window_seconds: 300,
+     *         type: 'error_rate',
+     *       },
+     *       name: 'x',
+     *     },
+     *   );
+     * ```
+     */
+    create(projectID, body, options) {
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/health/alert_rules`, health_alert_rules_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Retrieve the current configuration of a health alert rule owned by this project.
+     *
+     * @example
+     * ```ts
+     * const healthAlertRule =
+     *   await client.admin.organization.projects.health.alertRules.retrieve(
+     *     'alertrule_ecc2efdd09bd231a9ad9bd2aada37aa7',
+     *     { project_id: 'x' },
+     *   );
+     * ```
+     */
+    retrieve(alertRuleID, params, options) {
+        const { project_id } = params;
+        return this._client.get(utils_path_path `/organization/projects/${project_id}/health/alert_rules/${alertRuleID}`, health_alert_rules_resolveResourceRequestOptions(options, (options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Update a project-owned health alert rule using its current version. Omitted
+     * fields are preserved.
+     *
+     * @example
+     * ```ts
+     * const healthAlertRule =
+     *   await client.admin.organization.projects.health.alertRules.update(
+     *     'alertrule_ecc2efdd09bd231a9ad9bd2aada37aa7',
+     *     { project_id: 'x', expected_version: 1 },
+     *   );
+     * ```
+     */
+    update(alertRuleID, params, options) {
+        const { project_id, ...body } = params;
+        return this._client.post(utils_path_path `/organization/projects/${project_id}/health/alert_rules/${alertRuleID}`, health_alert_rules_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    list(projectID, query = {}, options) {
+        const normalizeRequestOptionsForQueryOptions = health_alert_rules_normalizeRequestOptionsForQuery(query, ['enabled', 'limit', 'page', 'type'], options);
+        if (normalizeRequestOptionsForQueryOptions !== undefined) {
+            options = normalizeRequestOptionsForQueryOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/health/alert_rules`, (pagination_TokenPage), health_alert_rules_resolveResourceRequestOptions(options, (options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Delete a project-owned health alert rule using its current version.
+     *
+     * @example
+     * ```ts
+     * const deletedHealthAlertRule =
+     *   await client.admin.organization.projects.health.alertRules.delete(
+     *     'alertrule_ecc2efdd09bd231a9ad9bd2aada37aa7',
+     *     { project_id: 'x', expected_version: 1 },
+     *   );
+     * ```
+     */
+    delete(alertRuleID, params, options) {
+        const { project_id, expected_version } = params;
+        return this._client.delete(utils_path_path `/organization/projects/${project_id}/health/alert_rules/${alertRuleID}`, health_alert_rules_resolveResourceRequestOptions(options, (options) => ({
+            query: { expected_version },
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+}
+//# sourceMappingURL=alert-rules.mjs.map
+;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/organization/projects/health/alerts.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+
+function health_alerts_resolveResourceRequestOptions(options, buildOptions) {
+    return Promise.resolve(options).then(buildOptions);
+}
+class alerts_Alerts extends resource_APIResource {
+    /**
+     * Retrieve a retained notification owned by this project using an organization
+     * Admin API key.
+     *
+     * @example
+     * ```ts
+     * const healthAlert =
+     *   await client.admin.organization.projects.health.alerts.retrieve(
+     *     'alert_id',
+     *     { project_id: 'x' },
+     *   );
+     * ```
+     */
+    retrieve(alertID, params, options) {
+        const { project_id } = params;
+        return this._client.get(utils_path_path `/organization/projects/${project_id}/health/alerts/${alertID}`, health_alerts_resolveResourceRequestOptions(options, (options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+}
+//# sourceMappingURL=alerts.mjs.map
+;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/organization/projects/health/health.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+
+
+
+
+class health_Health extends resource_APIResource {
+    constructor() {
+        super(...arguments);
+        this.alerts = new alerts_Alerts(this._client);
+        this.alertRules = new alert_rules_AlertRules(this._client);
+    }
+}
+health_Health.Alerts = alerts_Alerts;
+health_Health.AlertRules = alert_rules_AlertRules;
+//# sourceMappingURL=health.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/organization/projects/service-accounts/api-keys.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
@@ -129295,6 +129706,8 @@ users_users_Users.Roles = users_roles_Roles;
 
 
 
+
+
 function projects_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
@@ -129367,6 +129780,7 @@ class projects_Projects extends resource_APIResource {
         this.spendLimit = new spend_limit_SpendLimit(this._client);
         this.spendAlerts = new spend_alerts_SpendAlerts(this._client);
         this.certificates = new projects_certificates_Certificates(this._client);
+        this.health = new health_Health(this._client);
     }
     /**
      * Create a new project in the organization. Projects can be created and archived,
@@ -129467,6 +129881,7 @@ projects_Projects.DataRetention = data_retention_DataRetention;
 projects_Projects.SpendLimit = spend_limit_SpendLimit;
 projects_Projects.SpendAlerts = spend_alerts_SpendAlerts;
 projects_Projects.Certificates = projects_certificates_Certificates;
+projects_Projects.Health = health_Health;
 //# sourceMappingURL=projects.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/organization/users/roles.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
@@ -130083,6 +130498,8 @@ WorkloadIdentityProviders.FederationRules = FederationRules;
 
 
 
+
+
 class organization_organization_Organization extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -130101,6 +130518,7 @@ class organization_organization_Organization extends resource_APIResource {
         this.spendAlerts = new SpendAlerts(this._client);
         this.certificates = new certificates_Certificates(this._client);
         this.projects = new projects_Projects(this._client);
+        this.health = new Health(this._client);
     }
 }
 organization_organization_Organization.AuditLogs = AuditLogs;
@@ -130118,6 +130536,7 @@ organization_organization_Organization.SpendLimit = SpendLimit;
 organization_organization_Organization.SpendAlerts = SpendAlerts;
 organization_organization_Organization.Certificates = certificates_Certificates;
 organization_organization_Organization.Projects = projects_Projects;
+organization_organization_Organization.Health = Health;
 //# sourceMappingURL=organization.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/admin.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
@@ -131126,9 +131545,13 @@ function files_resolveResourceRequestOptions(options, buildOptions) {
 }
 class environments_files_Files extends resource_APIResource {
     /**
-     * Copies inline bytes or a Files API file into a connected execution environment,
-     * replacing an existing regular file at the same path. Upload between turns and
-     * wait for success before starting the next turn. See
+     * Writes inline bytes or a Files API file, replacing an existing regular file at
+     * the same path. Uploading wakes a suspended session-owned sandbox that supports
+     * restore. Early in that restore, uploads can return success once their files are
+     * durably saved. Later uploads wait for the sandbox to connect. Upload between
+     * turns and wait for all uploads to succeed before sending input. The next turn
+     * waits for all accepted files to be installed. If installation fails after a
+     * successful upload, the session fails and its error identifies the file. See
      * [environment files](https://developers.openai.com/api/docs/guides/agents-api/environments/files).
      *
      * @example
@@ -134477,7 +134900,7 @@ class Responses extends resource_APIResource {
      * ```ts
      * const betaCompactedResponse =
      *   await client.beta.responses.compact({
-     *     model: 'gpt-6-astra',
+     *     model: 'gpt-6.2-sol',
      *   });
      * ```
      */
@@ -139260,6 +139683,15 @@ function getExpectedOutputItemType(event) {
     }
     return expectedOutputItemTypes[event.type];
 }
+// Web search can cite text in function arguments. Emit the citation without attaching it to the call.
+function isFunctionCallCitation(event, output) {
+    if (event.type !== 'response.output_text.annotation.added' ||
+        Object.getOwnPropertyDescriptor(output, 'type')?.value !== 'function_call') {
+        return false;
+    }
+    const annotation = Object.getOwnPropertyDescriptor(event, 'annotation')?.value;
+    return values_isObj(annotation) && Object.getOwnPropertyDescriptor(annotation, 'type')?.value === 'url_citation';
+}
 function validateResponseOutputItemIdentity(output, replacement, eventType) {
     getOutputItemIdentityKeys(output, eventType);
     getOutputItemIdentityKeys(replacement, eventType);
@@ -139310,7 +139742,7 @@ function validateOutputItemIdentity(event, snapshot, rejectInvalidShellTargets) 
         throw new error_OpenAIError(`expected item_id '${outputID}', got '${itemEvent.item_id}'`);
     }
     const expectedType = getExpectedOutputItemType(itemEvent);
-    if (output.type !== expectedType) {
+    if (output.type !== expectedType && !isFunctionCallCitation(itemEvent, output)) {
         throw new error_OpenAIError(`expected output item type '${expectedType}', got '${output.type}'`);
     }
 }
@@ -140836,7 +141268,7 @@ class responses_Responses extends resource_APIResource {
      * @example
      * ```ts
      * const compactedResponse = await client.responses.compact({
-     *   model: 'gpt-6-astra',
+     *   model: 'gpt-6.2-sol',
      * });
      * ```
      */
@@ -140866,15 +141298,15 @@ responses_Responses.InputTokens = input_tokens_InputTokens;
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function alerts_resolveResourceRequestOptions(options, buildOptions) {
+function safety_alerts_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
-class Alerts extends resource_APIResource {
+class safety_alerts_Alerts extends resource_APIResource {
     /**
      * Get a safety alert belonging to the authenticated API project.
      */
     retrieve(id, options) {
-        return this._client.get(utils_path_path `/safety/alerts/${id}`, alerts_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/safety/alerts/${id}`, safety_alerts_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
     }
 }
 //# sourceMappingURL=alerts.mjs.map
@@ -140905,11 +141337,11 @@ class Safety extends resource_APIResource {
     constructor() {
         super(...arguments);
         this.cases = new Cases(this._client);
-        this.alerts = new Alerts(this._client);
+        this.alerts = new safety_alerts_Alerts(this._client);
     }
 }
 Safety.Cases = Cases;
-Safety.Alerts = Alerts;
+Safety.Alerts = safety_alerts_Alerts;
 //# sourceMappingURL=safety.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/resources/skills/content.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
@@ -142174,7 +142606,7 @@ class webhooks_webhooks_Webhooks extends resource_APIResource {
      * ```ts
      * const webhookEndpointWithSecret =
      *   await client.webhooks.create({
-     *     event_types: ['batch.completed'],
+     *     event_types: ['health.alert.triggered'],
      *     name: 'x',
      *     url: 'https://',
      *   });
@@ -142264,7 +142696,7 @@ class webhooks_webhooks_Webhooks extends resource_APIResource {
      * ```ts
      * const webhookEndpointTestResult =
      *   await client.webhooks.test('whe_123', {
-     *     event_type: 'batch.completed',
+     *     event_type: 'health.alert.triggered',
      *   });
      * ```
      */
