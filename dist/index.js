@@ -117401,7 +117401,7 @@ function addRequestID(value, response) {
 //# sourceMappingURL=parse.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/version.mjs
 /** Version of the installed OpenAI SDK package. */
-const openai_version_VERSION = '7.69.0'; // x-release-please-version
+const openai_version_VERSION = '7.71.0'; // x-release-please-version
 //# sourceMappingURL=version.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/internal/detect-platform.mjs
 
@@ -125830,6 +125830,51 @@ class AdminAPIKeys extends resource_APIResource {
     }
 }
 //# sourceMappingURL=admin-api-keys.mjs.map
+;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/organization/api-key-settings.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+function api_key_settings_resolveResourceRequestOptions(options, buildOptions) {
+    return Promise.resolve(options).then(buildOptions);
+}
+class APIKeySettings extends resource_APIResource {
+    /**
+     * Retrieve the organization policy for creating new project-attached keys.
+     *
+     * @example
+     * ```ts
+     * const organizationAPIKeySettings =
+     *   await client.admin.organization.apiKeySettings.retrieve();
+     * ```
+     */
+    retrieve(options) {
+        return this._client.get('/organization/api_key_settings', api_key_settings_resolveResourceRequestOptions(options, (options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Update which project-attached keys can be created. Requires organization.read
+     * and organization.write. Omitted key types retain their current policy.
+     *
+     * @example
+     * ```ts
+     * const organizationAPIKeySettings =
+     *   await client.admin.organization.apiKeySettings.update({
+     *     creation: {
+     *       user_owned_project_keys: { allowed: true },
+     *     },
+     *   });
+     * ```
+     */
+    update(body, options) {
+        return this._client.post('/organization/api_key_settings', api_key_settings_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+}
+//# sourceMappingURL=api-key-settings.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/organization/audit-logs.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
@@ -126368,22 +126413,6 @@ function external_storage_normalizeRequestOptionsForQuery(value, queryKeys, opti
     }));
 }
 class ExternalStorage extends resource_APIResource {
-    /**
-     * Register one customer-managed external storage configuration.
-     *
-     * @example
-     * ```ts
-     * const externalStorageConfiguration =
-     *   await client.admin.organization.externalStorage.create({
-     *     project_id: 'proj_123',
-     *     provider: {
-     *       bucket: 'bucket',
-     *       role_arn: 'role_arn',
-     *       type: 'aws',
-     *     },
-     *   });
-     * ```
-     */
     create(body, options) {
         return this._client.post('/organization/external_storage', external_storage_resolveResourceRequestOptions(options, (options) => ({
             body,
@@ -126735,6 +126764,50 @@ class Roles extends resource_APIResource {
     }
 }
 //# sourceMappingURL=roles.mjs.map
+;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/organization/service-tier-settings.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+function service_tier_settings_resolveResourceRequestOptions(options, buildOptions) {
+    return Promise.resolve(options).then(buildOptions);
+}
+class ServiceTierSettings extends resource_APIResource {
+    /**
+     * Retrieve the enabled tiers for the organization bound to the Admin API key.
+     *
+     * @example
+     * ```ts
+     * const organizationServiceTierSettings =
+     *   await client.admin.organization.serviceTierSettings.retrieve();
+     * ```
+     */
+    retrieve(options) {
+        return this._client.get('/organization/service_tier_settings', service_tier_settings_resolveResourceRequestOptions(options, (options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Choose which service tiers requests in this organization can use. Requires
+     * organization.read and organization.write. See
+     * [`service_tier` in the Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create).
+     *
+     * @example
+     * ```ts
+     * const organizationServiceTierSettings =
+     *   await client.admin.organization.serviceTierSettings.update(
+     *     { enabled_tiers: 'all' },
+     *   );
+     * ```
+     */
+    update(body, options) {
+        return this._client.post('/organization/service_tier_settings', service_tier_settings_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+}
+//# sourceMappingURL=service-tier-settings.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/organization/spend-alerts.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
@@ -127042,7 +127115,7 @@ class Usage extends resource_APIResource {
      * ```ts
      * const response =
      *   await client.admin.organization.usage.costs({
-     *     start_time: 0,
+     *     start_time: 1796256000,
      *   });
      * ```
      */
@@ -127868,7 +127941,13 @@ function api_keys_normalizeRequestOptionsForQuery(value, queryKeys, options) {
 }
 class projects_api_keys_APIKeys extends resource_APIResource {
     /**
-     * Retrieves an API key in the project.
+     * Retrieves an API key's current retained metadata in the project.
+     *
+     * Set `include_disabled=true` to retrieve disabled or revoked keys, or active keys
+     * whose owners have lost project access. Revoked keys return `status: "inactive"`.
+     * Without this option, existing not-found responses are preserved. Keys whose
+     * owner or redacted value is no longer retained return `404` even when
+     * `include_disabled=true`.
      *
      * @example
      * ```ts
@@ -127880,8 +127959,9 @@ class projects_api_keys_APIKeys extends resource_APIResource {
      * ```
      */
     retrieve(apiKeyID, params, options) {
-        const { project_id } = params;
+        const { project_id, ...query } = params;
         return this._client.get(utils_path_path `/organization/projects/${project_id}/api_keys/${apiKeyID}`, api_keys_resolveResourceRequestOptions(options, (options) => ({
+            query,
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127928,7 +128008,7 @@ class projects_api_keys_APIKeys extends resource_APIResource {
         })));
     }
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = api_keys_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'owner_project_access'], options);
+        const normalizeRequestOptionsForQueryOptions = api_keys_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'owner_project_access', 'status'], options);
         if (normalizeRequestOptionsForQueryOptions !== undefined) {
             options = normalizeRequestOptionsForQueryOptions;
             query = {};
@@ -128499,10 +128579,10 @@ class projects_roles_Roles extends resource_APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function service_tier_settings_resolveResourceRequestOptions(options, buildOptions) {
+function projects_service_tier_settings_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
-class ServiceTierSettings extends resource_APIResource {
+class service_tier_settings_ServiceTierSettings extends resource_APIResource {
     /**
      * Retrieve the configured default and enabled service tiers for a project.
      *
@@ -128515,7 +128595,7 @@ class ServiceTierSettings extends resource_APIResource {
      * ```
      */
     retrieve(projectID, options) {
-        return this._client.get(utils_path_path `/organization/projects/${projectID}/service_tier_settings`, service_tier_settings_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${projectID}/service_tier_settings`, projects_service_tier_settings_resolveResourceRequestOptions(options, (options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128534,7 +128614,7 @@ class ServiceTierSettings extends resource_APIResource {
      * ```
      */
     update(projectID, body, options) {
-        return this._client.post(utils_path_path `/organization/projects/${projectID}/service_tier_settings`, service_tier_settings_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/service_tier_settings`, projects_service_tier_settings_resolveResourceRequestOptions(options, (options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -129772,7 +129852,7 @@ class projects_Projects extends resource_APIResource {
         this.apiKeys = new projects_api_keys_APIKeys(this._client);
         this.rateLimits = new projects_rate_limits_RateLimits(this._client);
         this.modelPermissions = new ModelPermissions(this._client);
-        this.serviceTierSettings = new ServiceTierSettings(this._client);
+        this.serviceTierSettings = new service_tier_settings_ServiceTierSettings(this._client);
         this.hostedToolPermissions = new HostedToolPermissions(this._client);
         this.groups = new groups_Groups(this._client);
         this.roles = new projects_roles_Roles(this._client);
@@ -129873,7 +129953,7 @@ projects_Projects.ServiceAccounts = projects_service_accounts_service_accounts_S
 projects_Projects.APIKeys = projects_api_keys_APIKeys;
 projects_Projects.RateLimits = projects_rate_limits_RateLimits;
 projects_Projects.ModelPermissions = ModelPermissions;
-projects_Projects.ServiceTierSettings = ServiceTierSettings;
+projects_Projects.ServiceTierSettings = service_tier_settings_ServiceTierSettings;
 projects_Projects.HostedToolPermissions = HostedToolPermissions;
 projects_Projects.Groups = groups_Groups;
 projects_Projects.Roles = projects_roles_Roles;
@@ -130500,6 +130580,13 @@ WorkloadIdentityProviders.FederationRules = FederationRules;
 
 
 
+
+
+
+
+function organization_resolveResourceRequestOptions(options, buildOptions) {
+    return Promise.resolve(options).then(buildOptions);
+}
 class organization_organization_Organization extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -130519,6 +130606,40 @@ class organization_organization_Organization extends resource_APIResource {
         this.certificates = new certificates_Certificates(this._client);
         this.projects = new projects_Projects(this._client);
         this.health = new Health(this._client);
+        this.serviceTierSettings = new ServiceTierSettings(this._client);
+        this.apiKeySettings = new APIKeySettings(this._client);
+    }
+    /**
+     * Retrieve the organization bound to the Admin API key. Requires
+     * organization.read.
+     *
+     * @example
+     * ```ts
+     * const organizationProfile =
+     *   await client.admin.organization.retrieve();
+     * ```
+     */
+    retrieve(options) {
+        return this._client.get('/organization', organization_resolveResourceRequestOptions(options, (options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Update the organization bound to the Admin API key. Requires organization.write.
+     *
+     * @example
+     * ```ts
+     * const organizationProfile =
+     *   await client.admin.organization.update({ title: 'x' });
+     * ```
+     */
+    update(body, options) {
+        return this._client.post('/organization', organization_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
 }
 organization_organization_Organization.AuditLogs = AuditLogs;
@@ -130537,6 +130658,8 @@ organization_organization_Organization.SpendAlerts = SpendAlerts;
 organization_organization_Organization.Certificates = certificates_Certificates;
 organization_organization_Organization.Projects = projects_Projects;
 organization_organization_Organization.Health = Health;
+organization_organization_Organization.ServiceTierSettings = ServiceTierSettings;
+organization_organization_Organization.APIKeySettings = APIKeySettings;
 //# sourceMappingURL=organization.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/resources/admin/admin.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
@@ -131908,6 +132031,551 @@ class EnvironmentInfosPage extends CursorPage {
 environments_Environments.Files = environments_files_Files;
 environments_Environments.Templates = Templates;
 //# sourceMappingURL=environments.mjs.map
+;// CONCATENATED MODULE: ./node_modules/openai/resources/beta/agents/history-stores/sessions.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+
+
+
+function sessions_resolveResourceRequestOptions(options, buildOptions) {
+    return Promise.resolve(options).then(buildOptions);
+}
+// Recognizable options across SDK runtime versions. Keep this independent of
+// private RequestOptions fields so older handwritten runtimes still compile.
+const sessions_normalizeRequestOptionsForQueryKeys = new Set([
+    'method',
+    'path',
+    'query',
+    'body',
+    'headers',
+    'maxRetries',
+    'stream',
+    'timeout',
+    'httpAgent',
+    'fetchOptions',
+    'signal',
+    'idempotencyKey',
+    'defaultBaseURL',
+    '__metadata',
+    '__binaryRequest',
+    '__binaryResponse',
+    '__streamClass',
+    '__streamMode',
+    '__security',
+    '__synthesizeEventData',
+]);
+function sessions_normalizeRequestOptionsForQuery(value, queryKeys, options) {
+    if (typeof value !== 'object' || value === null)
+        return undefined;
+    // Optional never fields can still be explicitly undefined unless consumers
+    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
+    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
+    const keys = entries.map(([key]) => key);
+    const requestOnly = keys.some((key) => sessions_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
+    if (!requestOnly)
+        return undefined;
+    // Declared query fields, including stream, must use the query argument.
+    // Mixing them with request-only options is ambiguous and could change the return type.
+    if (options !== undefined ||
+        keys.some((key) => !sessions_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
+        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
+    }
+    // The query position must not gain authority to change the request destination
+    // or transport. Those overrides require the explicit request options argument.
+    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
+        throw new TypeError('Pass transport overrides in the explicit request options argument.');
+    }
+    // Copy only the validated fields. Spreading value would reintroduce undefined
+    // transport overrides, and deleting them would mutate the caller's object.
+    return Object.fromEntries(entries.map(([key, descriptor]) => {
+        if ('value' in descriptor)
+            return [key, descriptor.value];
+        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
+    }));
+}
+class sessions_Sessions extends resource_APIResource {
+    list(storeID, query = {}, options) {
+        const normalizeRequestOptionsForQueryOptions = sessions_normalizeRequestOptionsForQuery(query, ['limit', 'page'], options);
+        if (normalizeRequestOptionsForQueryOptions !== undefined) {
+            options = normalizeRequestOptionsForQueryOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(utils_path_path `/agents/history_stores/${storeID}/sessions`, (pagination_TokenPage), sessions_resolveResourceRequestOptions(options, (options) => ({
+            query,
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+//# sourceMappingURL=sessions.mjs.map
+;// CONCATENATED MODULE: ./node_modules/openai/resources/beta/agents/history-stores/history-stores.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+
+
+
+
+
+function history_stores_resolveResourceRequestOptions(options, buildOptions) {
+    return Promise.resolve(options).then(buildOptions);
+}
+// Recognizable options across SDK runtime versions. Keep this independent of
+// private RequestOptions fields so older handwritten runtimes still compile.
+const history_stores_normalizeRequestOptionsForQueryKeys = new Set([
+    'method',
+    'path',
+    'query',
+    'body',
+    'headers',
+    'maxRetries',
+    'stream',
+    'timeout',
+    'httpAgent',
+    'fetchOptions',
+    'signal',
+    'idempotencyKey',
+    'defaultBaseURL',
+    '__metadata',
+    '__binaryRequest',
+    '__binaryResponse',
+    '__streamClass',
+    '__streamMode',
+    '__security',
+    '__synthesizeEventData',
+]);
+function history_stores_normalizeRequestOptionsForQuery(value, queryKeys, options) {
+    if (typeof value !== 'object' || value === null)
+        return undefined;
+    // Optional never fields can still be explicitly undefined unless consumers
+    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
+    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
+    const keys = entries.map(([key]) => key);
+    const requestOnly = keys.some((key) => history_stores_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
+    if (!requestOnly)
+        return undefined;
+    // Declared query fields, including stream, must use the query argument.
+    // Mixing them with request-only options is ambiguous and could change the return type.
+    if (options !== undefined ||
+        keys.some((key) => !history_stores_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
+        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
+    }
+    // The query position must not gain authority to change the request destination
+    // or transport. Those overrides require the explicit request options argument.
+    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
+        throw new TypeError('Pass transport overrides in the explicit request options argument.');
+    }
+    // Copy only the validated fields. Spreading value would reintroduce undefined
+    // transport overrides, and deleting them would mutate the caller's object.
+    return Object.fromEntries(entries.map(([key, descriptor]) => {
+        if ('value' in descriptor)
+            return [key, descriptor.value];
+        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
+    }));
+}
+class HistoryStores extends resource_APIResource {
+    constructor() {
+        super(...arguments);
+        this.sessions = new sessions_Sessions(this._client);
+    }
+    /**
+     * Create a history store.
+     *
+     * @example
+     * ```ts
+     * const historyStore =
+     *   await client.beta.agents.historyStores.create({
+     *     name: 'Customer support',
+     *   });
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/agents/history_stores', history_stores_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Retrieve a history store.
+     *
+     * @example
+     * ```ts
+     * const historyStore =
+     *   await client.beta.agents.historyStores.retrieve(
+     *     'store_id',
+     *   );
+     * ```
+     */
+    retrieve(storeID, options) {
+        return this._client.get(utils_path_path `/agents/history_stores/${storeID}`, history_stores_resolveResourceRequestOptions(options, (options) => ({
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Update a history store name or metadata.
+     *
+     * @example
+     * ```ts
+     * const historyStore =
+     *   await client.beta.agents.historyStores.update(
+     *     'store_id',
+     *     { name: 'Customer support' },
+     *   );
+     * ```
+     */
+    update(storeID, body, options) {
+        return this._client.post(utils_path_path `/agents/history_stores/${storeID}`, history_stores_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    list(query = {}, options) {
+        const normalizeRequestOptionsForQueryOptions = history_stores_normalizeRequestOptionsForQuery(query, ['limit', 'page'], options);
+        if (normalizeRequestOptionsForQueryOptions !== undefined) {
+            options = normalizeRequestOptionsForQueryOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList('/agents/history_stores', (pagination_TokenPage), history_stores_resolveResourceRequestOptions(options, (options) => ({
+            query,
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Delete a history store without deleting its source sessions.
+     *
+     * @example
+     * ```ts
+     * const historyStoreDeleted =
+     *   await client.beta.agents.historyStores.delete('store_id');
+     * ```
+     */
+    delete(storeID, options) {
+        return this._client.delete(utils_path_path `/agents/history_stores/${storeID}`, history_stores_resolveResourceRequestOptions(options, (options) => ({
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+HistoryStores.Sessions = sessions_Sessions;
+//# sourceMappingURL=history-stores.mjs.map
+;// CONCATENATED MODULE: ./node_modules/openai/resources/beta/agents/memory-stores/notes.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+
+
+
+function notes_resolveResourceRequestOptions(options, buildOptions) {
+    return Promise.resolve(options).then(buildOptions);
+}
+// Recognizable options across SDK runtime versions. Keep this independent of
+// private RequestOptions fields so older handwritten runtimes still compile.
+const notes_normalizeRequestOptionsForQueryKeys = new Set([
+    'method',
+    'path',
+    'query',
+    'body',
+    'headers',
+    'maxRetries',
+    'stream',
+    'timeout',
+    'httpAgent',
+    'fetchOptions',
+    'signal',
+    'idempotencyKey',
+    'defaultBaseURL',
+    '__metadata',
+    '__binaryRequest',
+    '__binaryResponse',
+    '__streamClass',
+    '__streamMode',
+    '__security',
+    '__synthesizeEventData',
+]);
+function notes_normalizeRequestOptionsForQuery(value, queryKeys, options) {
+    if (typeof value !== 'object' || value === null)
+        return undefined;
+    // Optional never fields can still be explicitly undefined unless consumers
+    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
+    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
+    const keys = entries.map(([key]) => key);
+    const requestOnly = keys.some((key) => notes_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
+    if (!requestOnly)
+        return undefined;
+    // Declared query fields, including stream, must use the query argument.
+    // Mixing them with request-only options is ambiguous and could change the return type.
+    if (options !== undefined ||
+        keys.some((key) => !notes_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
+        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
+    }
+    // The query position must not gain authority to change the request destination
+    // or transport. Those overrides require the explicit request options argument.
+    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
+        throw new TypeError('Pass transport overrides in the explicit request options argument.');
+    }
+    // Copy only the validated fields. Spreading value would reintroduce undefined
+    // transport overrides, and deleting them would mutate the caller's object.
+    return Object.fromEntries(entries.map(([key, descriptor]) => {
+        if ('value' in descriptor)
+            return [key, descriptor.value];
+        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
+    }));
+}
+class Notes extends resource_APIResource {
+    /**
+     * Create a memory note.
+     *
+     * @example
+     * ```ts
+     * const memoryNote =
+     *   await client.beta.agents.memoryStores.notes.create(
+     *     'store_id',
+     *     { content: 'content', path: 'path' },
+     *   );
+     * ```
+     */
+    create(storeID, body, options) {
+        return this._client.post(utils_path_path `/agents/memory_stores/${storeID}/notes`, notes_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Retrieve a memory note.
+     *
+     * @example
+     * ```ts
+     * const memoryNote =
+     *   await client.beta.agents.memoryStores.notes.retrieve(
+     *     'note_id',
+     *     { store_id: 'store_id' },
+     *   );
+     * ```
+     */
+    retrieve(noteID, params, options) {
+        const { store_id } = params;
+        return this._client.get(utils_path_path `/agents/memory_stores/${store_id}/notes/${noteID}`, notes_resolveResourceRequestOptions(options, (options) => ({
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Update a memory note.
+     *
+     * @example
+     * ```ts
+     * const memoryNote =
+     *   await client.beta.agents.memoryStores.notes.update(
+     *     'note_id',
+     *     {
+     *       store_id: 'store_id',
+     *       content: 'content',
+     *       expected_revision: 0,
+     *     },
+     *   );
+     * ```
+     */
+    update(noteID, params, options) {
+        const { store_id, ...body } = params;
+        return this._client.post(utils_path_path `/agents/memory_stores/${store_id}/notes/${noteID}`, notes_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    list(storeID, query = {}, options) {
+        const normalizeRequestOptionsForQueryOptions = notes_normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizeRequestOptionsForQueryOptions !== undefined) {
+            options = normalizeRequestOptionsForQueryOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(utils_path_path `/agents/memory_stores/${storeID}/notes`, (CursorPage), notes_resolveResourceRequestOptions(options, (options) => ({
+            query,
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Delete a memory note.
+     *
+     * @example
+     * ```ts
+     * const memoryNoteDeleted =
+     *   await client.beta.agents.memoryStores.notes.delete(
+     *     'note_id',
+     *     { store_id: 'store_id', expected_revision: 0 },
+     *   );
+     * ```
+     */
+    delete(noteID, params, options) {
+        const { store_id, expected_revision } = params;
+        return this._client.delete(utils_path_path `/agents/memory_stores/${store_id}/notes/${noteID}`, notes_resolveResourceRequestOptions(options, (options) => ({
+            query: { expected_revision },
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+//# sourceMappingURL=notes.mjs.map
+;// CONCATENATED MODULE: ./node_modules/openai/resources/beta/agents/memory-stores/memory-stores.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+
+
+
+
+
+function memory_stores_resolveResourceRequestOptions(options, buildOptions) {
+    return Promise.resolve(options).then(buildOptions);
+}
+// Recognizable options across SDK runtime versions. Keep this independent of
+// private RequestOptions fields so older handwritten runtimes still compile.
+const memory_stores_normalizeRequestOptionsForQueryKeys = new Set([
+    'method',
+    'path',
+    'query',
+    'body',
+    'headers',
+    'maxRetries',
+    'stream',
+    'timeout',
+    'httpAgent',
+    'fetchOptions',
+    'signal',
+    'idempotencyKey',
+    'defaultBaseURL',
+    '__metadata',
+    '__binaryRequest',
+    '__binaryResponse',
+    '__streamClass',
+    '__streamMode',
+    '__security',
+    '__synthesizeEventData',
+]);
+function memory_stores_normalizeRequestOptionsForQuery(value, queryKeys, options) {
+    if (typeof value !== 'object' || value === null)
+        return undefined;
+    // Optional never fields can still be explicitly undefined unless consumers
+    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
+    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
+    const keys = entries.map(([key]) => key);
+    const requestOnly = keys.some((key) => memory_stores_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
+    if (!requestOnly)
+        return undefined;
+    // Declared query fields, including stream, must use the query argument.
+    // Mixing them with request-only options is ambiguous and could change the return type.
+    if (options !== undefined ||
+        keys.some((key) => !memory_stores_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
+        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
+    }
+    // The query position must not gain authority to change the request destination
+    // or transport. Those overrides require the explicit request options argument.
+    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
+        throw new TypeError('Pass transport overrides in the explicit request options argument.');
+    }
+    // Copy only the validated fields. Spreading value would reintroduce undefined
+    // transport overrides, and deleting them would mutate the caller's object.
+    return Object.fromEntries(entries.map(([key, descriptor]) => {
+        if ('value' in descriptor)
+            return [key, descriptor.value];
+        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
+    }));
+}
+class memory_stores_MemoryStores extends resource_APIResource {
+    constructor() {
+        super(...arguments);
+        this.notes = new Notes(this._client);
+    }
+    /**
+     * Create a memory store.
+     *
+     * @example
+     * ```ts
+     * const memoryStore =
+     *   await client.beta.agents.memoryStores.create({
+     *     name: 'Customer support',
+     *   });
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/agents/memory_stores', memory_stores_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Retrieve a memory store.
+     *
+     * @example
+     * ```ts
+     * const memoryStore =
+     *   await client.beta.agents.memoryStores.retrieve(
+     *     'store_id',
+     *   );
+     * ```
+     */
+    retrieve(storeID, options) {
+        return this._client.get(utils_path_path `/agents/memory_stores/${storeID}`, memory_stores_resolveResourceRequestOptions(options, (options) => ({
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Update a memory store.
+     *
+     * @example
+     * ```ts
+     * const memoryStore =
+     *   await client.beta.agents.memoryStores.update('store_id', {
+     *     name: 'Customer support',
+     *   });
+     * ```
+     */
+    update(storeID, body, options) {
+        return this._client.post(utils_path_path `/agents/memory_stores/${storeID}`, memory_stores_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    list(query = {}, options) {
+        const normalizeRequestOptionsForQueryOptions = memory_stores_normalizeRequestOptionsForQuery(query, ['limit', 'page'], options);
+        if (normalizeRequestOptionsForQueryOptions !== undefined) {
+            options = normalizeRequestOptionsForQueryOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList('/agents/memory_stores', (pagination_TokenPage), memory_stores_resolveResourceRequestOptions(options, (options) => ({
+            query,
+            ...options,
+            headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+memory_stores_MemoryStores.Notes = Notes;
+//# sourceMappingURL=memory-stores.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/lib/beta/agents/pages.mjs
 
 
@@ -132873,10 +133541,26 @@ function isInputContent(value) {
     }
     return values_hasOwn(content, 'type') && values_hasOwn(content, field) && typeof content[field] === 'string';
 }
+/** Distinguish explicit failures from ordinary JSON across ESM and CJS imports. @internal */
+const failureReason = Symbol.for('openai.beta.agents.toolFailure');
+/**
+ * Return this value from a local Agents tool to submit a failed call.
+ * The model receives the message verbatim. Only include information safe to share.
+ * Throw unexpected errors instead to keep their details local.
+ */
+function toolFailure(message) {
+    return Object.freeze({ [failureReason]: message });
+}
 //# sourceMappingURL=tool-output.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/lib/beta/agents/tool-stages.mjs
 /** @internal */
 const toolStages = Symbol.for('openai.beta.agents.toolStages');
+/** Opt in to receiving call identity without changing existing callbacks' arguments. @internal */
+const toolContext = Symbol.for('openai.beta.agents.toolContext');
+/** @internal */
+function acceptsToolContext(handler) {
+    return Object.getOwnPropertyDescriptor(handler, toolContext)?.value === true;
+}
 //# sourceMappingURL=tool-stages.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/lib/beta/agents/tool-dispatcher.mjs
 var _AgentToolDispatcher_instances, _AgentToolDispatcher_handlers, _AgentToolDispatcher_options, _AgentToolDispatcher_sessions, _AgentToolDispatcher_controller, _AgentToolDispatcher_onToolError, _AgentToolDispatcher_result, _AgentToolDispatcher_checkAbort, _AgentToolDispatcher_abortError, _AgentToolDispatcher_wait, _AgentToolDispatcher_submit;
@@ -132896,8 +133580,26 @@ function normalizedOutput(value) {
     }
     throw new error_OpenAIError('Tool output must be text, content, a JSON object, or null');
 }
+function failedToolResult(call, error) {
+    return {
+        type: 'agent.session.input.tool_result',
+        turn_id: call.turn_id,
+        call_id: call.call_id,
+        success: false,
+        error,
+    };
+}
 // oxlint-disable-next-line anti-slop/no-object-parameters -- The public AgentToolOutput contract accepts arbitrary JSON-serializable object results.
 function toolResult(call, value) {
+    const failure = values_isObj(value) && Object.getOwnPropertyDescriptor(value, failureReason);
+    if (failure) {
+        const message = failure.value;
+        // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Only a literal string from the handler may cross the model-visible error boundary.
+        if (typeof message !== 'string') {
+            throw new error_OpenAIError('A tool failure message must be a string');
+        }
+        return failedToolResult(call, message);
+    }
     const output = values_isObj(value) ? JSON.stringify(value) : value;
     // Detect unserializable callback results inside the redacted failure boundary.
     const serialized = JSON.stringify(output);
@@ -132953,6 +133655,12 @@ class AgentToolDispatcher {
     }
 }
 _AgentToolDispatcher_handlers = new WeakMap(), _AgentToolDispatcher_options = new WeakMap(), _AgentToolDispatcher_sessions = new WeakMap(), _AgentToolDispatcher_controller = new WeakMap(), _AgentToolDispatcher_onToolError = new WeakMap(), _AgentToolDispatcher_instances = new WeakSet(), _AgentToolDispatcher_result = async function _AgentToolDispatcher_result(call, handler, sessionID) {
+    const context = Object.freeze({
+        tool_name: call.name,
+        session_id: sessionID,
+        turn_id: call.turn_id,
+        call_id: call.call_id,
+    });
     let stage = 'arguments';
     try {
         const args = typeof call.arguments === 'string' ? JSON.parse(call.arguments) : call.arguments;
@@ -132962,25 +133670,24 @@ _AgentToolDispatcher_handlers = new WeakMap(), _AgentToolDispatcher_options = ne
         stage = 'execution';
         // SAFETY: Arguments were parsed as JSON and checked to be a non-null non-array object before invoking the handler.
         const arguments_ = args;
-        const output = await __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_wait).call(this, () => __classPrivateFieldGet(this, _AgentToolDispatcher_onToolError, "f") && handler[toolStages]
-            ? handler(arguments_, (value) => {
-                stage = value;
-            })
-            : handler(arguments_));
+        const output = await __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_wait).call(this, () => {
+            if (acceptsToolContext(handler)) {
+                return handler(arguments_, context);
+            }
+            if (__classPrivateFieldGet(this, _AgentToolDispatcher_onToolError, "f") && handler[toolStages]) {
+                return handler(arguments_, (value) => {
+                    stage = value;
+                });
+            }
+            return handler(arguments_);
+        });
         stage = 'output';
         return toolResult(call, output);
     }
     catch (error) {
         __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_checkAbort).call(this);
         if (__classPrivateFieldGet(this, _AgentToolDispatcher_onToolError, "f")) {
-            const failure = Object.freeze({
-                error,
-                stage,
-                tool_name: call.name,
-                session_id: sessionID,
-                turn_id: call.turn_id,
-                call_id: call.call_id,
-            });
+            const failure = Object.freeze({ ...context, error, stage });
             try {
                 await __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_wait).call(this, () => __classPrivateFieldGet(this, _AgentToolDispatcher_onToolError, "f")?.call(this, failure));
             }
@@ -132989,13 +133696,7 @@ _AgentToolDispatcher_handlers = new WeakMap(), _AgentToolDispatcher_options = ne
                 __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_checkAbort).call(this);
             }
         }
-        return {
-            type: 'agent.session.input.tool_result',
-            turn_id: call.turn_id,
-            call_id: call.call_id,
-            success: false,
-            error: 'Tool handler failed.',
-        };
+        return failedToolResult(call, 'Tool handler failed.');
     }
 }, _AgentToolDispatcher_checkAbort = function _AgentToolDispatcher_checkAbort() {
     if (__classPrivateFieldGet(this, _AgentToolDispatcher_controller, "f").signal.aborted) {
@@ -133461,7 +134162,7 @@ _ResultCollection_iterator = new WeakMap(), _ResultCollection_ended = new WeakMa
 };
 //# sourceMappingURL=result-collection.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/lib/agents/agent-session-stream.mjs
-var _AgentSessionStream_instances, _AgentSessionStream_consumed, _AgentSessionStream_format, _AgentSessionStream_parsedResult, _AgentSessionStream_collection, _AgentSessionStream_stream, _AgentSessionStream_response, _AgentSessionStream_reading, _AgentSessionStream_sessions, _AgentSessionStream_sessionID, _AgentSessionStream_input, _AgentSessionStream_dispatcher, _AgentSessionStream_inputKey, _AgentSessionStream_options, _AgentSessionStream_iterate, _AgentSessionStream_checkAbort, _AgentSessionStream_abortError;
+var _AgentSessionStream_instances, _AgentSessionStream_consumed, _AgentSessionStream_format, _AgentSessionStream_parsedResult, _AgentSessionStream_collection, _AgentSessionStream_stream, _AgentSessionStream_response, _AgentSessionStream_reading, _AgentSessionStream_sessions, _AgentSessionStream_sessionID, _AgentSessionStream_input, _AgentSessionStream_dispatcher, _AgentSessionStream_inputKey, _AgentSessionStream_assumeIdle, _AgentSessionStream_options, _AgentSessionStream_iterate, _AgentSessionStream_checkAbort, _AgentSessionStream_abortError;
 
 
 
@@ -133509,6 +134210,7 @@ class AgentSessionStream {
         _AgentSessionStream_input.set(this, void 0);
         _AgentSessionStream_dispatcher.set(this, void 0);
         _AgentSessionStream_inputKey.set(this, void 0);
+        _AgentSessionStream_assumeIdle.set(this, void 0);
         _AgentSessionStream_options.set(this, void 0);
         const input = typeof params.input === 'string'
             ? [{ role: 'user', content: [{ type: 'input_text', text: params.input }] }]
@@ -133522,6 +134224,7 @@ class AgentSessionStream {
         }
         __classPrivateFieldSet(this, _AgentSessionStream_sessions, sessions, "f");
         __classPrivateFieldSet(this, _AgentSessionStream_sessionID, sessionID, "f");
+        __classPrivateFieldSet(this, _AgentSessionStream_assumeIdle, params.assumeIdle === true, "f");
         __classPrivateFieldSet(this, _AgentSessionStream_input, { type: 'agent.session.input.message', input }, "f");
         const headers = internal_headers_buildHeaders([options?.headers]);
         __classPrivateFieldSet(this, _AgentSessionStream_inputKey, headers.nulls.has('idempotency-key')
@@ -133546,7 +134249,7 @@ class AgentSessionStream {
         }
     }
     /** Starts iteration once; use for await to ensure early exits close the connection. */
-    [(_AgentSessionStream_consumed = new WeakMap(), _AgentSessionStream_format = new WeakMap(), _AgentSessionStream_parsedResult = new WeakMap(), _AgentSessionStream_collection = new WeakMap(), _AgentSessionStream_stream = new WeakMap(), _AgentSessionStream_response = new WeakMap(), _AgentSessionStream_reading = new WeakMap(), _AgentSessionStream_sessions = new WeakMap(), _AgentSessionStream_sessionID = new WeakMap(), _AgentSessionStream_input = new WeakMap(), _AgentSessionStream_dispatcher = new WeakMap(), _AgentSessionStream_inputKey = new WeakMap(), _AgentSessionStream_options = new WeakMap(), _AgentSessionStream_instances = new WeakSet(), Symbol.asyncIterator)]() {
+    [(_AgentSessionStream_consumed = new WeakMap(), _AgentSessionStream_format = new WeakMap(), _AgentSessionStream_parsedResult = new WeakMap(), _AgentSessionStream_collection = new WeakMap(), _AgentSessionStream_stream = new WeakMap(), _AgentSessionStream_response = new WeakMap(), _AgentSessionStream_reading = new WeakMap(), _AgentSessionStream_sessions = new WeakMap(), _AgentSessionStream_sessionID = new WeakMap(), _AgentSessionStream_input = new WeakMap(), _AgentSessionStream_dispatcher = new WeakMap(), _AgentSessionStream_inputKey = new WeakMap(), _AgentSessionStream_assumeIdle = new WeakMap(), _AgentSessionStream_options = new WeakMap(), _AgentSessionStream_instances = new WeakSet(), Symbol.asyncIterator)]() {
         if (__classPrivateFieldGet(this, _AgentSessionStream_consumed, "f")) {
             throw new error_OpenAIError('An AgentSessionStream can only be consumed once');
         }
@@ -133575,9 +134278,11 @@ _AgentSessionStream_iterate = async function* _AgentSessionStream_iterate() {
             this.abort(externalSignal.reason);
         }
         __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_checkAbort).call(this);
-        const session = await __classPrivateFieldGet(this, _AgentSessionStream_sessions, "f").retrieve(__classPrivateFieldGet(this, _AgentSessionStream_sessionID, "f"), options);
-        if (session.status !== 'idle') {
-            throw new error_OpenAIError('sessions.stream requires an idle session; use sessions.events.stream for active sessions');
+        if (!__classPrivateFieldGet(this, _AgentSessionStream_assumeIdle, "f")) {
+            const session = await __classPrivateFieldGet(this, _AgentSessionStream_sessions, "f").retrieve(__classPrivateFieldGet(this, _AgentSessionStream_sessionID, "f"), options);
+            if (session.status !== 'idle') {
+                throw new error_OpenAIError('sessions.stream requires an idle session; use sessions.events.stream for active sessions');
+            }
         }
         const subscription = await __classPrivateFieldGet(this, _AgentSessionStream_sessions, "f").events.stream(__classPrivateFieldGet(this, _AgentSessionStream_sessionID, "f"), {}, options).withResponse();
         __classPrivateFieldSet(this, _AgentSessionStream_stream, subscription.data, "f");
@@ -133743,7 +134448,7 @@ function captureCreationTools(body, options) {
 
 
 
-function sessions_resolveResourceRequestOptions(options, buildOptions) {
+function sessions_sessions_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
 function sessions_withBodyFinalization(options, finalization) {
@@ -133751,7 +134456,7 @@ function sessions_withBodyFinalization(options, finalization) {
 }
 // Recognizable options across SDK runtime versions. Keep this independent of
 // private RequestOptions fields so older handwritten runtimes still compile.
-const sessions_normalizeRequestOptionsForQueryKeys = new Set([
+const sessions_sessions_normalizeRequestOptionsForQueryKeys = new Set([
     'method',
     'path',
     'query',
@@ -133773,20 +134478,20 @@ const sessions_normalizeRequestOptionsForQueryKeys = new Set([
     '__security',
     '__synthesizeEventData',
 ]);
-function sessions_normalizeRequestOptionsForQuery(value, queryKeys, options) {
+function sessions_sessions_normalizeRequestOptionsForQuery(value, queryKeys, options) {
     if (typeof value !== 'object' || value === null)
         return undefined;
     // Optional never fields can still be explicitly undefined unless consumers
     // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
     const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
     const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => sessions_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
+    const requestOnly = keys.some((key) => sessions_sessions_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
     if (!requestOnly)
         return undefined;
     // Declared query fields, including stream, must use the query argument.
     // Mixing them with request-only options is ambiguous and could change the return type.
     if (options !== undefined ||
-        keys.some((key) => !sessions_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
+        keys.some((key) => !sessions_sessions_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
         throw new TypeError('Query parameters and request options must be passed as separate arguments.');
     }
     // The query position must not gain authority to change the request destination
@@ -133802,7 +134507,7 @@ function sessions_normalizeRequestOptionsForQuery(value, queryKeys, options) {
         return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
     }));
 }
-class sessions_Sessions extends resource_APIResource {
+class sessions_sessions_Sessions extends resource_APIResource {
     constructor() {
         super(...arguments);
         this.subagents = new Subagents(this._client);
@@ -133815,7 +134520,7 @@ class sessions_Sessions extends resource_APIResource {
     create(body, options) {
         const creation = captureCreationTools(body, options);
         const output = captureAgentOutput(creation.body, creation.options);
-        const request = (body, options) => this._client.post('/agents/sessions', sessions_resolveResourceRequestOptions(options, (options) => sessions_withBodyFinalization({
+        const request = (body, options) => this._client.post('/agents/sessions', sessions_sessions_resolveResourceRequestOptions(options, (options) => sessions_withBodyFinalization({
             body,
             ...options,
             headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -133842,7 +134547,7 @@ class sessions_Sessions extends resource_APIResource {
      * ```
      */
     retrieve(sessionID, options) {
-        return this._client.get(utils_path_path `/agents/sessions/${sessionID}`, sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/sessions/${sessionID}`, sessions_sessions_resolveResourceRequestOptions(options, (options) => ({
             ...options,
             headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -133861,7 +134566,7 @@ class sessions_Sessions extends resource_APIResource {
      * ```
      */
     update(sessionID, body = {}, options) {
-        return this._client.post(utils_path_path `/agents/sessions/${sessionID}`, sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/agents/sessions/${sessionID}`, sessions_sessions_resolveResourceRequestOptions(options, (options) => ({
             body,
             ...options,
             headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -133869,13 +134574,13 @@ class sessions_Sessions extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = sessions_normalizeRequestOptionsForQuery(query, ['after', 'agent_id', 'limit', 'metadata', 'order'], options);
+        const normalizeRequestOptionsForQueryOptions = sessions_sessions_normalizeRequestOptionsForQuery(query, ['after', 'agent_id', 'limit', 'metadata', 'order'], options);
         if (normalizeRequestOptionsForQueryOptions !== undefined) {
             options = normalizeRequestOptionsForQueryOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/agents/sessions', (CursorPage), sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/agents/sessions', (CursorPage), sessions_sessions_resolveResourceRequestOptions(options, (options) => ({
             query,
             ...options,
             headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -133885,8 +134590,9 @@ class sessions_Sessions extends resource_APIResource {
     /**
      * Removes a managed agent session from the public API and returns a deletion
      * confirmation. If backend execution has ended, deletion can cancel a still-open
-     * public turn and abandon unpublished outputs. Running execution must be cancelled
-     * first. Physical cleanup may continue asynchronously. See
+     * public turn and abandon unpublished outputs. Deletion may stop an active turn.
+     * If an active turn prevents deletion, cancel it or wait for it to finish, then
+     * retry. Physical cleanup may continue asynchronously. See
      * [managing sessions](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage).
      *
      * @example
@@ -133896,7 +134602,7 @@ class sessions_Sessions extends resource_APIResource {
      * ```
      */
     delete(sessionID, options) {
-        return this._client.delete(utils_path_path `/agents/sessions/${sessionID}`, sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/agents/sessions/${sessionID}`, sessions_sessions_resolveResourceRequestOptions(options, (options) => ({
             ...options,
             headers: internal_headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -133907,12 +134613,12 @@ class sessions_Sessions extends resource_APIResource {
         return new AgentSessionStream(this, sessionID, params, options);
     }
 }
-sessions_Sessions.Subagents = Subagents;
-sessions_Sessions.Artifacts = artifacts_Artifacts;
-sessions_Sessions.Items = Items;
-sessions_Sessions.Events = sessions_events_Events;
-sessions_Sessions.Traces = Traces;
-sessions_Sessions.Turns = turns_Turns;
+sessions_sessions_Sessions.Subagents = Subagents;
+sessions_sessions_Sessions.Artifacts = artifacts_Artifacts;
+sessions_sessions_Sessions.Items = Items;
+sessions_sessions_Sessions.Events = sessions_events_Events;
+sessions_sessions_Sessions.Traces = Traces;
+sessions_sessions_Sessions.Turns = turns_Turns;
 //# sourceMappingURL=sessions.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/resources/beta/agents/vaults/credentials.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
@@ -134263,6 +134969,10 @@ vaults_Vaults.Credentials = credentials_Credentials;
 
 
 
+
+
+
+
 function agents_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
@@ -134325,7 +135035,9 @@ class agents_Agents extends resource_APIResource {
         this.automations = new Automations(this._client);
         this.environments = new environments_Environments(this._client);
         this.vaults = new vaults_Vaults(this._client);
-        this.sessions = new sessions_Sessions(this._client);
+        this.sessions = new sessions_sessions_Sessions(this._client);
+        this.historyStores = new HistoryStores(this._client);
+        this.memoryStores = new memory_stores_MemoryStores(this._client);
     }
     /**
      * Creates a reusable agent without storing credentials. See
@@ -134415,7 +135127,9 @@ class agents_Agents extends resource_APIResource {
 agents_Agents.Automations = Automations;
 agents_Agents.Environments = environments_Environments;
 agents_Agents.Vaults = vaults_Vaults;
-agents_Agents.Sessions = sessions_Sessions;
+agents_Agents.Sessions = sessions_sessions_Sessions;
+agents_Agents.HistoryStores = HistoryStores;
+agents_Agents.MemoryStores = memory_stores_MemoryStores;
 //# sourceMappingURL=agents.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/openai/resources/beta/chatkit/sessions.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
@@ -135106,6 +135820,7 @@ class Steps extends resource_APIResource {
 
 
 
+/** @internal */
 function sleepUntilAborted(milliseconds, signal) {
     // oxlint-disable-next-line promise/avoid-new -- Timer and abort callbacks need a portable Promise bridge.
     return new Promise((resolve, reject) => {
@@ -135187,7 +135902,8 @@ function sleepUntilAborted(milliseconds, signal) {
 /**
  * Repeatedly retrieves a lifecycle resource using the existing polling-helper
  * headers. Intermediate states wait for the explicit interval (including zero),
- * the server interval, or five-second default; terminal states return the same parsed object.
+ * a server interval in the timer range (0 through 2,147,483,647 ms), or the
+ * five-second default. Terminal states return the same parsed object.
  * The caller's signal interrupts intermediate waits, unknown states retry
  * immediately, and retrieval errors propagate unchanged.
  *
@@ -135216,7 +135932,7 @@ async function pollWithResponse(retrieve, intermediateStatuses, terminalStatuses
                 if (headerInterval) {
                     // oxlint-disable-next-line radix -- Preserve the existing decimal and hexadecimal header parsing.
                     const headerIntervalMs = Number.parseInt(headerInterval);
-                    if (!Number.isNaN(headerIntervalMs)) {
+                    if (headerIntervalMs >= 0 && headerIntervalMs <= 2147483647) {
                         sleepInterval = headerIntervalMs;
                     }
                 }
