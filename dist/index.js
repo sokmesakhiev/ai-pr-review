@@ -117422,7 +117422,7 @@ function addRequestID(value, response) {
 //# sourceMappingURL=parse.mjs.map
 ;// ./node_modules/openai/version.mjs
 /** Version of the installed OpenAI SDK package. */
-const openai_version_VERSION = '7.71.0'; // x-release-please-version
+const openai_version_VERSION = '7.73.0'; // x-release-please-version
 //# sourceMappingURL=version.mjs.map
 ;// ./node_modules/openai/internal/detect-platform.mjs
 
@@ -126580,6 +126580,12 @@ class organization_invites_Invites extends resource_APIResource {
      * Create an invite for a user to the organization. The invite must be accepted by
      * the user before they have access to the organization.
      *
+     * Admin API keys currently cannot create invites with `role=owner`, even if the
+     * key has all permissions and was created by an organization owner. To invite an
+     * organization owner, use the
+     * [Members page](https://platform.openai.com/settings/organization/team) while
+     * signed in as an organization owner.
+     *
      * @example
      * ```ts
      * const invite =
@@ -127054,6 +127060,50 @@ class SpendLimit extends resource_APIResource {
     }
 }
 //# sourceMappingURL=spend-limit.mjs.map
+;// ./node_modules/openai/resources/admin/organization/text-watermarking.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+function text_watermarking_resolveResourceRequestOptions(options, buildOptions) {
+    return Promise.resolve(options).then(buildOptions);
+}
+class TextWatermarking extends resource_APIResource {
+    /**
+     * Get the organization's default text watermarking model selection. Available only
+     * to organizations enabled for text watermarking. Otherwise, returns HTTP 403 with
+     * code text_watermarking_unavailable, even with a valid Admin API key.
+     *
+     * @example
+     * ```ts
+     * const organizationTextWatermarking =
+     *   await client.admin.organization.textWatermarking.retrieve();
+     * ```
+     */
+    retrieve(options) {
+        return this._client.get('/organization/text_watermarking', text_watermarking_resolveResourceRequestOptions(options, (options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Replace the organization's default text watermarking model selection. Available
+     * only to organizations enabled for text watermarking. Otherwise, returns HTTP 403
+     * with code text_watermarking_unavailable, even with a valid Admin API key.
+     *
+     * @example
+     * ```ts
+     * const organizationTextWatermarking =
+     *   await client.admin.organization.textWatermarking.update();
+     * ```
+     */
+    update(body, options) {
+        return this._client.post('/organization/text_watermarking', text_watermarking_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+}
+//# sourceMappingURL=text-watermarking.mjs.map
 ;// ./node_modules/openai/resources/admin/organization/usage.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
@@ -128885,6 +128935,60 @@ class spend_limit_SpendLimit extends resource_APIResource {
     }
 }
 //# sourceMappingURL=spend-limit.mjs.map
+;// ./node_modules/openai/resources/admin/organization/projects/text-watermarking.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+
+function projects_text_watermarking_resolveResourceRequestOptions(options, buildOptions) {
+    return Promise.resolve(options).then(buildOptions);
+}
+class text_watermarking_TextWatermarking extends resource_APIResource {
+    /**
+     * Get a project's effective text watermarking model selection. Available only to
+     * organizations enabled for text watermarking. Otherwise, returns HTTP 403 with
+     * code text_watermarking_unavailable, even with a valid Admin API key.
+     *
+     * @example
+     * ```ts
+     * const projectTextWatermarking =
+     *   await client.admin.organization.projects.textWatermarking.retrieve(
+     *     'proj_123',
+     *   );
+     * ```
+     */
+    retrieve(projectID, options) {
+        return this._client.get(utils_path_path `/organization/projects/${projectID}/text_watermarking`, projects_text_watermarking_resolveResourceRequestOptions(options, (options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Replace a project's text watermarking selection or restore the organization
+     * default. Available only to organizations enabled for text watermarking.
+     * Otherwise, returns HTTP 403 with code text_watermarking_unavailable, even with a
+     * valid Admin API key.
+     *
+     * @example
+     * ```ts
+     * const projectTextWatermarking =
+     *   await client.admin.organization.projects.textWatermarking.update(
+     *     'proj_123',
+     *     {
+     *       enabled_model_ids: ['model-id'],
+     *       source: 'project_override',
+     *     },
+     *   );
+     * ```
+     */
+    update(projectID, body, options) {
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/text_watermarking`, projects_text_watermarking_resolveResourceRequestOptions(options, (options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+}
+//# sourceMappingURL=text-watermarking.mjs.map
 ;// ./node_modules/openai/resources/admin/organization/projects/groups/roles.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
@@ -129813,6 +129917,8 @@ users_users_Users.Roles = users_roles_Roles;
 
 
 
+
+
 function projects_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
@@ -129886,6 +129992,7 @@ class projects_Projects extends resource_APIResource {
         this.spendAlerts = new spend_alerts_SpendAlerts(this._client);
         this.certificates = new projects_certificates_Certificates(this._client);
         this.health = new health_Health(this._client);
+        this.textWatermarking = new text_watermarking_TextWatermarking(this._client);
     }
     /**
      * Create a new project in the organization. Projects can be created and archived,
@@ -129987,6 +130094,7 @@ projects_Projects.SpendLimit = spend_limit_SpendLimit;
 projects_Projects.SpendAlerts = spend_alerts_SpendAlerts;
 projects_Projects.Certificates = projects_certificates_Certificates;
 projects_Projects.Health = health_Health;
+projects_Projects.TextWatermarking = text_watermarking_TextWatermarking;
 //# sourceMappingURL=projects.mjs.map
 ;// ./node_modules/openai/resources/admin/organization/users/roles.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
@@ -130609,6 +130717,8 @@ WorkloadIdentityProviders.FederationRules = FederationRules;
 
 
 
+
+
 function organization_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
@@ -130633,6 +130743,7 @@ class organization_organization_Organization extends resource_APIResource {
         this.health = new Health(this._client);
         this.serviceTierSettings = new ServiceTierSettings(this._client);
         this.apiKeySettings = new APIKeySettings(this._client);
+        this.textWatermarking = new TextWatermarking(this._client);
     }
     /**
      * Retrieve the organization bound to the Admin API key. Requires
@@ -130685,6 +130796,7 @@ organization_organization_Organization.Projects = projects_Projects;
 organization_organization_Organization.Health = Health;
 organization_organization_Organization.ServiceTierSettings = ServiceTierSettings;
 organization_organization_Organization.APIKeySettings = APIKeySettings;
+organization_organization_Organization.TextWatermarking = TextWatermarking;
 //# sourceMappingURL=organization.mjs.map
 ;// ./node_modules/openai/resources/admin/admin.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
@@ -143963,7 +144075,9 @@ function resolveBedrockBearerAuth(options, { allowEnvironment = true, } = {}) {
 ;// ./node_modules/openai/internal/ws.mjs
 /* unused harmony import specifier */ var ws_concatBytes;
 /* unused harmony import specifier */ var ws_encodeUTF8;
+/* unused harmony import specifier */ var ws_getPlatformHeaders;
 /* unused harmony import specifier */ var ws_OpenAIError;
+
 
 
 const webSocketErrors = new WeakMap();
@@ -144003,6 +144117,12 @@ const REDIRECT_SAFE_WEBSOCKET_HEADERS = new Set([
     'x-trace-id',
 ]);
 const WEBSOCKET_METADATA_HEADER_NAMES = new Set([
+    'x-stainless-lang',
+    'x-stainless-package-version',
+    'x-stainless-runtime',
+    'x-stainless-runtime-version',
+    'x-stainless-os',
+    'x-stainless-arch',
     'accept',
     'accept-encoding',
     'accept-language',
@@ -144139,7 +144259,16 @@ function buildWebSocketOptions(client, authHeaders, options, removedHeaders, use
 }
 /** Prevents WebSocket redirects from forwarding caller or SDK credentials to another origin. */
 function protectWebSocketOptionsFromCredentialRedirects(options) {
-    const hasSensitiveHeader = Object.keys(options.headers ?? {}).some(isWebSocketCredentialHeader);
+    const headers = options.headers ?? {};
+    const hasSensitiveHeader = Object.keys(headers).some((name) => {
+        if (!isWebSocketCredentialHeader(name)) {
+            return false;
+        }
+        // Only immutable SDK-default values are safe; custom values and accessors remain protected.
+        const value = Object.getOwnPropertyDescriptor(headers, name)?.value;
+        return !(typeof value === 'string' &&
+            Object.entries(ws_getPlatformHeaders()).some(([platformName, platformValue]) => name.toLowerCase() === platformName.toLowerCase() && value === platformValue));
+    });
     if (!options.auth && !hasSensitiveHeader) {
         return options;
     }
@@ -144161,7 +144290,7 @@ function flattenRawData(data) {
     }
     return data;
 }
-function snapshotRawData(data) {
+function snapshotRawData(data, useIntrinsicCopy = false) {
     if (typeof data === 'string') {
         return data;
     }
@@ -144174,7 +144303,7 @@ function snapshotRawData(data) {
         return copy;
     }
     // oxlint-disable-next-line unicorn/prefer-spread -- ArrayBufferLike.slice copies bytes while spread changes the return type.
-    return data.slice(0);
+    return useIntrinsicCopy ? new Uint8Array(data).slice().buffer : data.slice(0);
 }
 /** Counts wire bytes without allocating another payload-sized buffer. */
 function rawByteLength(data) {
@@ -144216,12 +144345,13 @@ function rawByteLength(data) {
  */
 class SendQueue {
     /** Creates a queue with a one-mebibyte default byte budget. */
-    constructor(maxBytes = 1048576, allowOversizedFirstMessage = true) {
+    constructor(maxBytes = 1048576, allowOversizedFirstMessage = true, validate) {
         this._queue = [];
         this._cursor = 0;
         this._flushing = false;
         this._bytes = 0;
         this.allowOversizedFirstMessage = allowOversizedFirstMessage;
+        this.validate = validate;
         this._maxBytes = maxBytes;
     }
     /** New open-socket writes must queue behind an active flush. */
@@ -144246,6 +144376,7 @@ class SendQueue {
         if (this._queue !== pending) {
             throw new Error('WebSocket send queue was drained during serialization');
         }
+        this.validate?.(data);
         const byteLength = ws_encodeUTF8(data).byteLength;
         if (this._bytes + byteLength > this._maxBytes &&
             (!this.allowOversizedFirstMessage || this._queue.length > this._cursor)) {
@@ -144264,10 +144395,11 @@ class SendQueue {
      */
     enqueueRaw(data) {
         const pending = this._queue;
-        const snapshot = snapshotRawData(data);
+        const snapshot = snapshotRawData(data, this.validate !== undefined);
         if (this._queue !== pending) {
             throw new Error('WebSocket send queue was drained during raw snapshot');
         }
+        this.validate?.(snapshot);
         const byteLength = rawByteLength(snapshot);
         if (this._bytes + byteLength > this._maxBytes &&
             (!this.allowOversizedFirstMessage || this._queue.length > this._cursor)) {
@@ -144898,6 +145030,7 @@ class OpenAI {
         const headers = headers_buildHeaders([
             {
                 'User-Agent': this.getUserAgent(),
+                ...detect_platform_getPlatformHeaders(),
                 'OpenAI-Organization': this.organization,
                 'OpenAI-Project': this.project,
             },
@@ -146457,6 +146590,763 @@ function isUndiciDispatcherVersionMismatchError(error) {
     return false;
 }
 //# sourceMappingURL=client.mjs.map
+;// ./node_modules/openai/internal/native-response-message.mjs
+/* unused harmony import specifier */ var native_response_message_isObj;
+// oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- This validates captured provider data at the native replay boundary.
+
+// Stored messages can include inherited or non-enumerable fields that JSON omits.
+// oxlint-disable-next-line anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type -- The existing variant checks immediately validate this one captured, untrusted field.
+function emitted(value, key) {
+    return Object.prototype.propertyIsEnumerable.call(value, key) ? value[key] : undefined;
+}
+// Inspect every captured slot; sparse arrays serialize holes as null.
+function allEntries(value, accepts) {
+    if (!Array.isArray(value)) {
+        return false;
+    }
+    for (let index = 0; index < value.length; index += 1) {
+        const entry = Object.getOwnPropertyDescriptor(value, index);
+        if (!entry?.enumerable || !('value' in entry) || !accepts(entry.value)) {
+            return false;
+        }
+    }
+    return true;
+}
+function annotation(value) {
+    if (!native_response_message_isObj(value)) {
+        return false;
+    }
+    switch (emitted(value, 'type')) {
+        case 'file_citation': {
+            return (typeof emitted(value, 'file_id') === 'string' &&
+                typeof emitted(value, 'filename') === 'string' &&
+                Number.isInteger(emitted(value, 'index')));
+        }
+        case 'url_citation': {
+            return (typeof emitted(value, 'url') === 'string' &&
+                typeof emitted(value, 'title') === 'string' &&
+                Number.isInteger(emitted(value, 'start_index')) &&
+                Number.isInteger(emitted(value, 'end_index')));
+        }
+        case 'container_file_citation': {
+            return (typeof emitted(value, 'container_id') === 'string' &&
+                typeof emitted(value, 'file_id') === 'string' &&
+                typeof emitted(value, 'filename') === 'string' &&
+                Number.isInteger(emitted(value, 'start_index')) &&
+                Number.isInteger(emitted(value, 'end_index')));
+        }
+        case 'file_path': {
+            return typeof emitted(value, 'file_id') === 'string' && Number.isInteger(emitted(value, 'index'));
+        }
+        default: {
+            return false;
+        }
+    }
+}
+function topLogprob(value) {
+    return (native_response_message_isObj(value) &&
+        typeof emitted(value, 'token') === 'string' &&
+        typeof emitted(value, 'logprob') === 'number' &&
+        Number.isFinite(emitted(value, 'logprob')) &&
+        allEntries(emitted(value, 'bytes'), Number.isInteger));
+}
+function logprob(value) {
+    return native_response_message_isObj(value) && topLogprob(value) && allEntries(emitted(value, 'top_logprobs'), topLogprob);
+}
+function contentPart(value) {
+    if (!native_response_message_isObj(value)) {
+        return false;
+    }
+    if (emitted(value, 'type') === 'refusal') {
+        return typeof emitted(value, 'refusal') === 'string';
+    }
+    const logprobs = emitted(value, 'logprobs');
+    return (emitted(value, 'type') === 'output_text' &&
+        typeof emitted(value, 'text') === 'string' &&
+        allEntries(emitted(value, 'annotations'), annotation) &&
+        // Native Python output may serialize an absent optional logprobs list as null.
+        (logprobs === undefined || logprobs === null || allEntries(logprobs, logprob)));
+}
+function isCacheBreakpointTTL(ttl) {
+    return ttl === undefined || ttl === '30m' || ttl === '12h';
+}
+// Only user messages accept the nullable fields of ResponseUserInputContent.
+function inputCacheBreakpoint(value, role) {
+    return (value === undefined ||
+        (role === 'user' && value === null) ||
+        (native_response_message_isObj(value) && emitted(value, 'mode') === 'explicit' && isCacheBreakpointTTL(emitted(value, 'ttl'))));
+}
+// Validate native replay fields without discarding provider extension fields.
+// Runners impose any stronger completion rule at their own execution boundary.
+function isNativeResponseMessage(value) {
+    if (!native_response_message_isObj(value)) {
+        return false;
+    }
+    const status = emitted(value, 'status');
+    const phase = emitted(value, 'phase');
+    return (emitted(value, 'type') === 'message' &&
+        typeof emitted(value, 'id') === 'string' &&
+        emitted(value, 'role') === 'assistant' &&
+        (status === 'completed' || status === 'incomplete' || status === 'in_progress') &&
+        (phase === undefined || phase === null || phase === 'commentary' || phase === 'final_answer') &&
+        allEntries(emitted(value, 'content'), contentPart));
+}
+function decodedBase64Bytes(payload) {
+    const padding = Number(payload.endsWith('=')) + Number(payload.endsWith('=='));
+    return (payload.length / 4) * 3 - padding;
+}
+function audioInputFormat(value, payload) {
+    if (!native_response_message_isObj(value)) {
+        return false;
+    }
+    const encoding = emitted(value, 'type');
+    if (Object.keys(value).some((key) => key !== 'type' &&
+        !(encoding === 'audio/pcm' && key === 'sample_rate') &&
+        emitted(value, key) !== undefined)) {
+        return false;
+    }
+    const rate = emitted(value, 'sample_rate');
+    if (encoding === 'audio/pcm') {
+        if (typeof rate !== 'number' || !Number.isInteger(rate) || rate < 8000 || rate > 48000) {
+            return false;
+        }
+        if (payload === undefined) {
+            // Only the server can inspect a file_id.
+            return true;
+        }
+        // Count mono PCM16 samples without decoding the recording. Accept 12.5 ms to 20 minutes.
+        const samples = decodedBase64Bytes(payload) / 2;
+        return Number.isInteger(samples) && samples >= rate * 0.0125 && samples <= rate * 1200;
+    }
+    return (rate === undefined &&
+        ['audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/webm', 'audio/ogg'].some((type) => type === encoding));
+}
+// Data URLs also accept these MIME aliases for the canonical request formats.
+const audioMimeAliases = new Map([
+    ['audio/wave', 'audio/wav'],
+    ['audio/x-wav', 'audio/wav'],
+    ['audio/mp3', 'audio/mpeg'],
+    ['audio/m4a', 'audio/mp4'],
+    ['audio/x-m4a', 'audio/mp4'],
+]);
+const maxAudioURLLength = (/* unused pure expression or super */ null && (50 * 1024 * 1024));
+const maxVideoFrameBytes = (/* unused pure expression or super */ null && (50 * 1024 * 1024));
+function isBase64Payload(payload) {
+    return payload.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/u.test(payload);
+}
+const videoMediaTypes = (/* unused pure expression or super */ null && ({
+    frame: ['image/png', 'image/jpeg'],
+    server: ['audio/pcm'],
+    client: ['audio/wav', 'audio/wave', 'audio/x-wav', 'audio/mp4', 'audio/m4a', 'audio/x-m4a'],
+}));
+// Only video results allow MIME parameters on either side of a case-insensitive base64 marker.
+const videoMediaHeader = /^\s*data:[^;,]+(?:;[^;,=]+=[^;,]*)*;[Bb][Aa][Ss][Ee]64(?:;[^;,=]+=[^;,]*)*,/u;
+// A hosted read already contains PCM. Preserve its original URL without
+// applying the format and duration checks for a new audio input.
+function isReplayableVideoURL(value, kind) {
+    if (typeof value !== 'string' || (kind !== 'frame' && value.length > maxAudioURLLength)) {
+        return false;
+    }
+    const header = videoMediaHeader.exec(value)?.[0];
+    if (!header) {
+        return false;
+    }
+    const mime = header.slice(header.indexOf(':') + 1, header.indexOf(';'));
+    if (!videoMediaTypes[kind].includes(mime)) {
+        return false;
+    }
+    // oxlint-disable-next-line unicorn/prefer-string-replace-all -- Public SDK source targets ES2020.
+    const payload = value.slice(header.length).replace(/\s+/gu, '');
+    const bytes = decodedBase64Bytes(payload);
+    if (kind === 'frame' && bytes > maxVideoFrameBytes) {
+        return false;
+    }
+    return isBase64Payload(payload) && (kind !== 'server' || bytes % 2 === 0);
+}
+function audioURLMatchesFormat(url, format) {
+    if (typeof url !== 'string' || url.length > maxAudioURLLength) {
+        return false;
+    }
+    const header = /^data:audio\/[a-z0-9-]+;base64,/u.exec(url)?.[0];
+    if (!header) {
+        return false;
+    }
+    const source = header.slice('data:'.length, -';base64,'.length);
+    const mime = audioMimeAliases.get(source) ?? source;
+    // Only a container can supply its own sample rate when format is absent.
+    const declared = format === undefined ? { type: mime } : format;
+    if (!native_response_message_isObj(declared) || emitted(declared, 'type') !== mime) {
+        return false;
+    }
+    const payload = url.slice(header.length);
+    return isBase64Payload(payload) && audioInputFormat(declared, payload);
+}
+function isReplayableAudioInput(value, role) {
+    if (role !== 'user' || !native_response_message_isObj(value)) {
+        return false;
+    }
+    const fileId = emitted(value, 'file_id');
+    const audioURL = emitted(value, 'audio_url');
+    const format = emitted(value, 'format');
+    const validSource = audioURL === undefined
+        ? typeof fileId === 'string' &&
+            fileId.trim().length > 0 &&
+            (format === undefined || audioInputFormat(format))
+        : fileId === undefined && audioURLMatchesFormat(audioURL, format);
+    return validSource && inputCacheBreakpoint(emitted(value, 'prompt_cache_breakpoint'), role);
+}
+function inputImageDetail(detail, role) {
+    if (detail === undefined || detail === null) {
+        return role === 'user';
+    }
+    return detail === 'auto' || detail === 'low' || detail === 'high' || detail === 'original';
+}
+// Message input also includes earlier assistant output, but assistant easy inputs remain valid.
+function isNativeResponseMessageInput(value) {
+    if (!native_response_message_isObj(value)) {
+        return false;
+    }
+    const role = emitted(value, 'role');
+    const content = emitted(value, 'content');
+    if (role !== 'user' && role !== 'assistant' && role !== 'system' && role !== 'developer') {
+        return false;
+    }
+    const phase = emitted(value, 'phase');
+    if ((typeof content === 'string' || role === 'assistant') &&
+        phase !== undefined &&
+        phase !== null &&
+        phase !== 'commentary' &&
+        phase !== 'final_answer') {
+        return false;
+    }
+    if (typeof content === 'string') {
+        return true;
+    }
+    if (Array.isArray(content) &&
+        content.some((part) => native_response_message_isObj(part) && (emitted(part, 'type') === 'output_text' || emitted(part, 'type') === 'refusal'))) {
+        return isNativeResponseMessage(value);
+    }
+    return allEntries(content, (part) => {
+        if (!native_response_message_isObj(part)) {
+            return false;
+        }
+        switch (emitted(part, 'type')) {
+            case 'input_text': {
+                return (typeof emitted(part, 'text') === 'string' &&
+                    inputCacheBreakpoint(emitted(part, 'prompt_cache_breakpoint'), role));
+            }
+            case 'input_image': {
+                return (inputImageDetail(emitted(part, 'detail'), role) &&
+                    ['image_url', 'file_id'].every((name) => {
+                        const field = emitted(part, name);
+                        return field === undefined || field === null || typeof field === 'string';
+                    }) &&
+                    inputCacheBreakpoint(emitted(part, 'prompt_cache_breakpoint'), role));
+            }
+            case 'input_audio': {
+                return isReplayableAudioInput(part, role);
+            }
+            case 'input_file': {
+                const detail = emitted(part, 'detail');
+                const fileId = emitted(part, 'file_id');
+                return ((detail === undefined || detail === 'auto' || detail === 'low' || detail === 'high') &&
+                    (fileId === undefined || fileId === null || typeof fileId === 'string') &&
+                    ['file_data', 'file_url', 'filename'].every((name) => {
+                        const field = emitted(part, name);
+                        return field === undefined || (role === 'user' && field === null) || typeof field === 'string';
+                    }) &&
+                    inputCacheBreakpoint(emitted(part, 'prompt_cache_breakpoint'), role));
+            }
+            default: {
+                return false;
+            }
+        }
+    });
+}
+function reasoningUpdate(value) {
+    if (!native_response_message_isObj(value)) {
+        return false;
+    }
+    const effort = emitted(value, 'effort');
+    const experimental = emitted(value, 'experimental');
+    if (experimental !== undefined) {
+        if (!native_response_message_isObj(experimental)) {
+            return false;
+        }
+        const persistent = emitted(experimental, 'persistent');
+        if (persistent !== undefined) {
+            return ((effort === undefined || effort === null) &&
+                native_response_message_isObj(persistent) &&
+                emitted(persistent, 'deadline') === '24h');
+        }
+    }
+    return (typeof effort === 'string' &&
+        ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort));
+}
+function textUpdate(value) {
+    const format = native_response_message_isObj(value) && emitted(value, 'format');
+    if (!native_response_message_isObj(format)) {
+        return false;
+    }
+    const type = emitted(format, 'type');
+    if (type === 'text') {
+        return true;
+    }
+    const description = emitted(format, 'description');
+    const strict = emitted(format, 'strict');
+    return (type === 'json_schema' &&
+        typeof emitted(format, 'name') === 'string' &&
+        native_response_message_isObj(emitted(format, 'schema')) &&
+        (description === undefined || typeof description === 'string') &&
+        (strict === undefined || strict === null || typeof strict === 'boolean'));
+}
+// Replaying a configuration update must not change the runner's registered tools.
+function validateResponseConfigurationUpdate(value) {
+    if (!native_response_message_isObj(value) || Object.keys(value).some((key) => !['type', 'id', 'reasoning', 'text'].includes(key))) {
+        throw new TypeError('Ledger configuration update has unsupported fields.');
+    }
+    const id = emitted(value, 'id');
+    const reasoning = emitted(value, 'reasoning');
+    const text = emitted(value, 'text');
+    if ((id !== undefined && id !== null && typeof id !== 'string') ||
+        (reasoning === undefined && text === undefined) ||
+        (reasoning !== undefined && !reasoningUpdate(reasoning)) ||
+        (text !== undefined && !textUpdate(text))) {
+        throw new TypeError('Ledger history requires native configuration update fields.');
+    }
+}
+// Accept only native reasoning fields that can be replayed as Responses input.
+function isNativeResponseReasoning(value) {
+    if (!native_response_message_isObj(value)) {
+        return false;
+    }
+    const status = emitted(value, 'status');
+    const content = emitted(value, 'content');
+    const encrypted_content = emitted(value, 'encrypted_content');
+    return (emitted(value, 'type') === 'reasoning' &&
+        typeof emitted(value, 'id') === 'string' &&
+        allEntries(emitted(value, 'summary'), (part) => native_response_message_isObj(part) && emitted(part, 'type') === 'summary_text' && typeof emitted(part, 'text') === 'string') &&
+        (content === undefined ||
+            allEntries(content, (part) => native_response_message_isObj(part) &&
+                emitted(part, 'type') === 'reasoning_text' &&
+                typeof emitted(part, 'text') === 'string')) &&
+        (encrypted_content === undefined ||
+            encrypted_content === null ||
+            typeof encrypted_content === 'string') &&
+        (status === undefined || status === 'completed' || status === 'incomplete' || status === 'in_progress'));
+}
+//# sourceMappingURL=native-response-message.mjs.map
+;// ./node_modules/openai/lib/responses/ResponseInputItems.mjs
+/* unused harmony import specifier */ var ResponseInputItems_isReplayableVideoURL;
+/* unused harmony import specifier */ var ResponseInputItems_isReplayableAudioInput;
+/* unused harmony import specifier */ var ResponseInputItems_isObj;
+
+
+// Both input schemas bound diagnostics in Unicode code points, including line breaks.
+const videoDiagnostic = /^[\s\S]{1,2000}$/u;
+const videoCallId = /^[\s\S]{1,64}$/u;
+/**
+ * Normalizes a mixed array of stored response history items into clean
+ * `ResponseInputItem`s that can be sent back to `responses.create()`. Known items
+ * that cannot be replayed without changing their meaning are omitted. SDK-only
+ * parsed values are removed without changing the stored items. Supply hosted
+ * video calls and their results together. Unpaired hosted items are omitted.
+ * Client calls and results can be supplied on separate turns. Stored messages
+ * containing media without a usable source are omitted in full.
+ *
+ * @throws {TypeError} If an item type is not supported by the installed SDK.
+ */
+function toResponseInputItems(items) {
+    const inputItems = [];
+    const pending = new Map();
+    for (const item of items) {
+        const inputItem = toResponseInputItem(item);
+        if (!inputItem) {
+            continue;
+        }
+        // Calls can overlap. Record their original positions and match only usable results.
+        if ((inputItem.type === 'video_read_call' || inputItem.type === 'video_metadata_call') &&
+            inputItem.execution === 'server') {
+            if (pending.has(inputItem.call_id)) {
+                continue;
+            }
+            pending.set(inputItem.call_id, inputItems.length);
+        }
+        else if ((inputItem.type === 'video_read_call_output' || inputItem.type === 'video_metadata_call_output') &&
+            inputItem.execution === 'server') {
+            const index = pending.get(inputItem.call_id);
+            const call = index === undefined ? undefined : inputItems[index];
+            if (!call || `${call.type}_output` !== inputItem.type) {
+                continue;
+            }
+            // Server reads may return only the tracks present in this time window.
+            if (call.type === 'video_read_call' &&
+                inputItem.type === 'video_read_call_output' &&
+                // oxlint-disable-next-line anti-slop/no-runtime-typeof -- String diagnostics do not carry media.
+                typeof inputItem.output !== 'string') {
+                const { audio, frames } = inputItem.output;
+                if (audio && !call.modalities?.includes('audio')) {
+                    continue;
+                }
+                if (frames?.length) {
+                    // Normalization already checked strict ordering, so the endpoints bound every frame.
+                    const first = frames[0];
+                    // oxlint-disable-next-line unicorn/prefer-at -- The SDK targets ES2020.
+                    const last = frames[frames.length - 1];
+                    if (!call.modalities?.includes('frames') ||
+                        !isVideoTime(call.start_seconds) ||
+                        !isVideoTime(call.end_seconds) ||
+                        !first ||
+                        !last ||
+                        first.timestamp_seconds < call.start_seconds ||
+                        last.timestamp_seconds >= call.end_seconds) {
+                        continue;
+                    }
+                }
+            }
+            pending.delete(inputItem.call_id);
+        }
+        inputItems.push(inputItem);
+    }
+    if (pending.size === 0) {
+        return inputItems;
+    }
+    const unpaired = new Set(pending.values());
+    return inputItems.filter((_, index) => !unpaired.has(index));
+}
+/**
+ * Normalizes a stored response history item into a clean `ResponseInputItem`, or
+ * returns `null` when a known item cannot be replayed without changing its
+ * meaning. SDK-only parsed values are removed without changing the stored item.
+ * Use `toResponseInputItems` to match hosted video calls to their results.
+ *
+ * @throws {TypeError} If the item type is not supported by the installed SDK.
+ */
+function toResponseInputItem(item) {
+    switch (item.type) {
+        case undefined:
+        case 'message': {
+            // Both messages and item references may omit their type.
+            if (!('role' in item)) {
+                return stripCreatedBy(item);
+            }
+            if (!isReplayableMessage(item)) {
+                return null;
+            }
+            if (item.role !== 'assistant' || !('id' in item) || !Array.isArray(item.content)) {
+                return stripCreatedBy(item);
+            }
+            const content = item.content.map((part) => {
+                if ((part.type === 'output_text' || part.type === 'refusal') && 'parsed' in part) {
+                    const { parsed: _parsed, ...inputPart } = part;
+                    return inputPart;
+                }
+                return part;
+            });
+            if (content.every((part, index) => part === item.content[index])) {
+                return stripCreatedBy(item);
+            }
+            return { ...stripCreatedBy(item), content };
+        }
+        case 'function_call': {
+            const inputItem = stripCreatedBy(item);
+            if (!('parsed_arguments' in inputItem)) {
+                return inputItem;
+            }
+            const { parsed_arguments: _parsedArguments, ...withoutParsedArguments } = inputItem;
+            return withoutParsedArguments;
+        }
+        case 'video_metadata_call':
+        case 'video_read_call':
+        case 'video_metadata_call_output':
+        case 'video_read_call_output': {
+            // Validate the same enumerable fields that will survive replay before pairing.
+            const video = { ...item };
+            if (video.type !== item.type || !hasSource(video.call_id) || !videoCallId.test(video.call_id)) {
+                return null;
+            }
+            if (video.type === 'video_metadata_call' || video.type === 'video_read_call') {
+                if (!hasSource(video.id)) {
+                    return null;
+                }
+                const { file_id, video_id } = video;
+                // Completed replay requires a mode, even when the output omits it.
+                const execution = video.type === 'video_read_call'
+                    ? (video.execution ?? (file_id === undefined || file_id === null ? 'client' : 'server'))
+                    : video.execution;
+                if (execution === 'server'
+                    ? !isVideoId(file_id) || (video_id !== undefined && video_id !== null)
+                    : execution !== 'client' || !isVideoId(video_id) || (file_id !== undefined && file_id !== null)) {
+                    return null;
+                }
+                if (video.type === 'video_read_call') {
+                    if (!isReplayableVideoRead(video)) {
+                        return null;
+                    }
+                    return { ...stripCreatedBy(video), execution };
+                }
+            }
+            else if (video.id !== undefined &&
+                video.id !== null &&
+                // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Stored result IDs must be strings when present.
+                typeof video.id !== 'string') {
+                return null;
+            }
+            if (video.type === 'video_metadata_call_output') {
+                if (video.execution !== undefined && video.execution !== 'client' && video.execution !== 'server') {
+                    return null;
+                }
+                // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Only hosted metadata can return a diagnostic.
+                if (typeof video.output === 'string') {
+                    if (video.execution !== 'server' || !videoDiagnostic.test(video.output)) {
+                        return null;
+                    }
+                }
+                else {
+                    if (!isStoredObject(video.output)) {
+                        return null;
+                    }
+                    const metadata = { ...video.output };
+                    const { duration_seconds, source_fps } = metadata;
+                    if (
+                    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- An incomplete result must not consume the pending call.
+                    typeof metadata.has_audio !== 'boolean' ||
+                        !hasVideoDimensions(metadata) ||
+                        !isFinitePositive(duration_seconds) ||
+                        (source_fps === undefined || source_fps === null
+                            ? video.execution !== 'server'
+                            : !isFinitePositive(source_fps))) {
+                        return null;
+                    }
+                }
+            }
+            if (video.type === 'video_read_call_output') {
+                if (video.status !== 'completed' || (video.execution !== 'server' && video.execution !== 'client')) {
+                    return null;
+                }
+                // oxlint-disable-next-line anti-slop/no-runtime-typeof -- A diagnostic is replayable as a string. The media variant requires inline URLs.
+                if (typeof video.output === 'string') {
+                    if (!videoDiagnostic.test(video.output)) {
+                        return null;
+                    }
+                }
+                else {
+                    if (!isStoredObject(video.output)) {
+                        return null;
+                    }
+                    const { audio, frames } = video.output;
+                    if ((frames !== undefined &&
+                        frames !== null &&
+                        (!isStoredObject(video.output, 'frames') ||
+                            !Array.isArray(frames) ||
+                            frames.length > 16384)) ||
+                        (video.execution === 'server' && !audio && !frames?.length) ||
+                        (audio !== undefined &&
+                            audio !== null &&
+                            (!isStoredObject(video.output, 'audio') ||
+                                !isStoredObject(audio, 'start_seconds', 'audio_url') ||
+                                !isVideoTime(audio.start_seconds) ||
+                                !ResponseInputItems_isReplayableVideoURL(audio.audio_url, video.execution)))) {
+                        return null;
+                    }
+                    let previous = -1;
+                    for (const frame of frames ?? []) {
+                        if (!isStoredObject(frame, 'timestamp_seconds', 'image_url') ||
+                            !isVideoTime(frame.timestamp_seconds) ||
+                            frame.timestamp_seconds <= previous ||
+                            !ResponseInputItems_isReplayableVideoURL(frame.image_url, 'frame')) {
+                            return null;
+                        }
+                        previous = frame.timestamp_seconds;
+                    }
+                }
+            }
+            // SAFETY: The retained call fields and completed outputs match the replay input variants.
+            return stripCreatedBy(video);
+        }
+        case 'additional_tools': {
+            if (item.role !== 'developer') {
+                return null;
+            }
+            // SAFETY: The item discriminator selects its matching input type; removing output-only provenance fields preserves the remaining wire input fields.
+            return stripCreatedBy(item);
+        }
+        case 'shell_call_output': {
+            // SAFETY: The item discriminator selects its matching input type; removing output-only provenance fields preserves the remaining wire input fields.
+            const output = item.output.map((chunk) => stripCreatedBy(chunk));
+            // SAFETY: The item discriminator selects its matching input type; removing output-only provenance fields preserves the remaining wire input fields.
+            return {
+                ...stripCreatedBy(item),
+                output,
+            };
+        }
+        case 'computer_call_output': {
+            // SAFETY: Runtime API items may contain the output-only created_by field; this view permits removing it without changing the declared input type.
+            const { created_by: _createdBy, ...withoutCreatedBy } = item;
+            if (withoutCreatedBy.status === 'failed') {
+                return null;
+            }
+            // SAFETY: The item discriminator selects its matching input type; removing output-only provenance fields preserves the remaining wire input fields.
+            return withoutCreatedBy;
+        }
+        case 'custom_tool_call_output': {
+            if ('status' in item && item.status !== 'completed') {
+                return null;
+            }
+            // SAFETY: Runtime API items may contain the output-only created_by field; this view permits removing it without changing the declared input type.
+            const { created_by: _createdBy, status: _status, ...inputItem } = item;
+            // SAFETY: The item discriminator selects its matching input type; removing output-only provenance fields preserves the remaining wire input fields.
+            return inputItem;
+        }
+        case 'apply_patch_call':
+        case 'apply_patch_call_output':
+        case 'code_interpreter_call':
+        case 'compaction':
+        case 'compaction_trigger':
+        case 'computer_call':
+        case 'configuration_update':
+        case 'custom_tool_call':
+        case 'file_search_call':
+        case 'function_call_output':
+        case 'image_generation_call':
+        case 'item_reference':
+        case 'local_shell_call':
+        case 'local_shell_call_output':
+        case 'mcp_approval_request':
+        case 'mcp_approval_response':
+        case 'mcp_call':
+        case 'mcp_list_tools':
+        case 'program':
+        case 'program_output':
+        case 'reasoning':
+        case 'reasoning_deadline':
+        case 'current_time_reminder':
+        case 'clock_call':
+        case 'clock_call_output':
+        case 'shell_call':
+        case 'tool_search_call':
+        case 'tool_search_output':
+        case 'web_search_call':
+        case null: {
+            // SAFETY: The item discriminator selects its matching input type; removing output-only provenance fields preserves the remaining wire input fields.
+            return stripCreatedBy(item);
+        }
+        default: {
+            return ResponseInputItems_assertNever(item);
+        }
+    }
+}
+// Listed messages may contain redacted audio or a format that create cannot accept.
+// Reject the entire message so replay never silently changes its meaning.
+function isReplayableMessage(item) {
+    if (!Array.isArray(item.content)) {
+        return true;
+    }
+    for (const part of item.content) {
+        if (!isStoredObject(part, 'type')) {
+            return false;
+        }
+        if (part.type === 'input_video_reference') {
+            if (item.role !== 'user') {
+                return false;
+            }
+            const valid = part.execution === 'server'
+                ? isStoredObject(part, 'execution', 'file_id') &&
+                    isVideoId(part.file_id) &&
+                    /^file[a-zA-Z0-9_-]*$/u.test(part.file_id) &&
+                    (!('video_id' in part) || part.video_id === undefined)
+                : part.execution === 'client' &&
+                    isStoredObject(part, 'execution', 'video_id') &&
+                    isVideoId(part.video_id) &&
+                    (!('file_id' in part) || part.file_id === undefined);
+            if (!valid) {
+                return false;
+            }
+        }
+        if (part.type === 'input_audio' && !ResponseInputItems_isReplayableAudioInput(part, item.role)) {
+            return false;
+        }
+    }
+    return true;
+}
+// Nested objects are serialized in place. Required fields must be visible to JSON.
+function isStoredObject(value, ...required) {
+    return ResponseInputItems_isObj(value) && required.every((key) => Object.prototype.propertyIsEnumerable.call(value, key));
+}
+function isVideoTime(value) {
+    return value !== undefined && value !== null && Number.isFinite(value) && value >= 0;
+}
+function isUint32(value) {
+    return Number.isInteger(value) && value >= 0 && value <= 4294967295;
+}
+function isFinitePositive(value) {
+    return Number.isFinite(value) && value > 0;
+}
+function hasVideoDimensions(value) {
+    return (isStoredObject(value, 'width', 'height') &&
+        value.width > 0 &&
+        value.height > 0 &&
+        isUint32(value.width) &&
+        isUint32(value.height));
+}
+// Output events may still be streaming. The checks below prove that all fields
+// required for a completed replay are present before we normalize execution.
+function isReplayableVideoRead(item) {
+    const { start_seconds, end_seconds, compression, modalities, frames } = item;
+    if (!Array.isArray(modalities) || modalities.length === 0 || modalities.length > 2) {
+        return false;
+    }
+    // A sparse slot serializes as null and must not reserve the call ID.
+    for (const modality of modalities) {
+        if (modality !== 'audio' && (modality !== 'frames' || !frames)) {
+            return false;
+        }
+    }
+    if (frames !== undefined && frames !== null) {
+        if (!isStoredObject(frames, 'fps')) {
+            return false;
+        }
+        const { fps, size, crop } = frames;
+        if (!isFinitePositive(fps) || (size !== undefined && size !== null && !hasVideoDimensions(size))) {
+            return false;
+        }
+        if (crop !== undefined &&
+            crop !== null &&
+            (!isStoredObject(crop, 'x', 'y') || !hasVideoDimensions(crop) || !isUint32(crop.x) || !isUint32(crop.y))) {
+            return false;
+        }
+    }
+    return (item.status === 'completed' &&
+        isVideoTime(start_seconds) &&
+        isVideoTime(end_seconds) &&
+        end_seconds > start_seconds &&
+        (compression === undefined ||
+            compression === null ||
+            (Number.isFinite(compression) && compression >= 0 && compression <= 1)) &&
+        (modalities.length === 1 || modalities[0] !== modalities[1]));
+}
+function isVideoId(value) {
+    return hasSource(value) && value.length <= 64 && new TextEncoder().encode(value).length <= 64;
+}
+function hasSource(value) {
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Stored media from the API may lack a usable source.
+    return typeof value === 'string' && value.length > 0;
+}
+function stripCreatedBy(item) {
+    if (!('created_by' in item)) {
+        return item;
+    }
+    // SAFETY: Runtime API items may contain the output-only created_by field; this view permits removing it without changing the declared input type.
+    const { created_by: _createdBy, ...rest } = item;
+    // SAFETY: Only the optional output provenance property was removed; every field belonging to the generic input contract remains.
+    return rest;
+}
+function ResponseInputItems_assertNever(value) {
+    // SAFETY: This always-throwing path reports a runtime discriminator outside the current TypeScript union without accepting it as a valid item.
+    const type = value.type;
+    throw new TypeError(`Unsupported response item type: ${String(type)}`);
+}
+//# sourceMappingURL=ResponseInputItems.mjs.map
 ;// ./node_modules/openai/internal/runner-lifecycle.mjs
 /* unused harmony import specifier */ var runner_lifecycle_hasOwn;
 /* unused harmony import specifier */ var runner_lifecycle_buildHeaders;
@@ -146682,186 +147572,9 @@ function protectRunnerJSON(value) {
     }
 }
 //# sourceMappingURL=runner-lifecycle.mjs.map
-;// ./node_modules/openai/internal/native-response-message.mjs
-/* unused harmony import specifier */ var native_response_message_hasOwn;
-/* unused harmony import specifier */ var native_response_message_isObj;
-// oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- This validates captured provider data at the native replay boundary.
-
-// Native replay values have already been cloned from provider output.
-// oxlint-disable-next-line anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type -- The existing variant checks immediately validate this one captured, untrusted field.
-function emitted(value, key) {
-    return native_response_message_hasOwn(value, key) ? value[key] : undefined;
-}
-// Inspect every captured slot; sparse arrays serialize holes as null.
-function allEntries(value, accepts) {
-    if (!Array.isArray(value)) {
-        return false;
-    }
-    for (let index = 0; index < value.length; index += 1) {
-        const entry = Object.getOwnPropertyDescriptor(value, index);
-        if (!entry?.enumerable || !('value' in entry) || !accepts(entry.value)) {
-            return false;
-        }
-    }
-    return true;
-}
-function annotation(value) {
-    if (!native_response_message_isObj(value)) {
-        return false;
-    }
-    switch (emitted(value, 'type')) {
-        case 'file_citation': {
-            return (typeof emitted(value, 'file_id') === 'string' &&
-                typeof emitted(value, 'filename') === 'string' &&
-                Number.isInteger(emitted(value, 'index')));
-        }
-        case 'url_citation': {
-            return (typeof emitted(value, 'url') === 'string' &&
-                typeof emitted(value, 'title') === 'string' &&
-                Number.isInteger(emitted(value, 'start_index')) &&
-                Number.isInteger(emitted(value, 'end_index')));
-        }
-        case 'container_file_citation': {
-            return (typeof emitted(value, 'container_id') === 'string' &&
-                typeof emitted(value, 'file_id') === 'string' &&
-                typeof emitted(value, 'filename') === 'string' &&
-                Number.isInteger(emitted(value, 'start_index')) &&
-                Number.isInteger(emitted(value, 'end_index')));
-        }
-        case 'file_path': {
-            return typeof emitted(value, 'file_id') === 'string' && Number.isInteger(emitted(value, 'index'));
-        }
-        default: {
-            return false;
-        }
-    }
-}
-function topLogprob(value) {
-    return (native_response_message_isObj(value) &&
-        typeof emitted(value, 'token') === 'string' &&
-        typeof emitted(value, 'logprob') === 'number' &&
-        Number.isFinite(emitted(value, 'logprob')) &&
-        allEntries(emitted(value, 'bytes'), Number.isInteger));
-}
-function logprob(value) {
-    return native_response_message_isObj(value) && topLogprob(value) && allEntries(emitted(value, 'top_logprobs'), topLogprob);
-}
-function contentPart(value) {
-    if (!native_response_message_isObj(value)) {
-        return false;
-    }
-    if (emitted(value, 'type') === 'refusal') {
-        return typeof emitted(value, 'refusal') === 'string';
-    }
-    const logprobs = emitted(value, 'logprobs');
-    return (emitted(value, 'type') === 'output_text' &&
-        typeof emitted(value, 'text') === 'string' &&
-        allEntries(emitted(value, 'annotations'), annotation) &&
-        // Native Python output may serialize an absent optional logprobs list as null.
-        (logprobs === undefined || logprobs === null || allEntries(logprobs, logprob)));
-}
-function inputCacheBreakpoint(value) {
-    return value === undefined || (native_response_message_isObj(value) && emitted(value, 'mode') === 'explicit');
-}
-// Validate native replay fields without discarding provider extension fields.
-// Runners impose any stronger completion rule at their own execution boundary.
-function isNativeResponseMessage(value) {
-    if (!native_response_message_isObj(value)) {
-        return false;
-    }
-    const status = emitted(value, 'status');
-    const phase = emitted(value, 'phase');
-    return (emitted(value, 'type') === 'message' &&
-        typeof emitted(value, 'id') === 'string' &&
-        emitted(value, 'role') === 'assistant' &&
-        (status === 'completed' || status === 'incomplete' || status === 'in_progress') &&
-        (phase === undefined || phase === null || phase === 'commentary' || phase === 'final_answer') &&
-        allEntries(emitted(value, 'content'), contentPart));
-}
-// Message input also includes earlier assistant output, but assistant easy inputs remain valid.
-function isNativeResponseMessageInput(value) {
-    if (!native_response_message_isObj(value)) {
-        return false;
-    }
-    const role = emitted(value, 'role');
-    const content = emitted(value, 'content');
-    if (role !== 'user' && role !== 'assistant' && role !== 'system' && role !== 'developer') {
-        return false;
-    }
-    const phase = emitted(value, 'phase');
-    if ((typeof content === 'string' || role === 'assistant') &&
-        phase !== undefined &&
-        phase !== null &&
-        phase !== 'commentary' &&
-        phase !== 'final_answer') {
-        return false;
-    }
-    if (typeof content === 'string') {
-        return true;
-    }
-    if (Array.isArray(content) &&
-        content.some((part) => native_response_message_isObj(part) && (emitted(part, 'type') === 'output_text' || emitted(part, 'type') === 'refusal'))) {
-        return isNativeResponseMessage(value);
-    }
-    return allEntries(content, (part) => {
-        if (!native_response_message_isObj(part)) {
-            return false;
-        }
-        switch (emitted(part, 'type')) {
-            case 'input_text': {
-                return (typeof emitted(part, 'text') === 'string' &&
-                    inputCacheBreakpoint(emitted(part, 'prompt_cache_breakpoint')));
-            }
-            case 'input_image': {
-                const detail = emitted(part, 'detail');
-                return ((detail === 'auto' || detail === 'low' || detail === 'high' || detail === 'original') &&
-                    ['image_url', 'file_id'].every((name) => {
-                        const field = emitted(part, name);
-                        return field === undefined || field === null || typeof field === 'string';
-                    }) &&
-                    inputCacheBreakpoint(emitted(part, 'prompt_cache_breakpoint')));
-            }
-            case 'input_file': {
-                const detail = emitted(part, 'detail');
-                const fileId = emitted(part, 'file_id');
-                return ((detail === undefined || detail === 'auto' || detail === 'low' || detail === 'high') &&
-                    (fileId === undefined || fileId === null || typeof fileId === 'string') &&
-                    ['file_data', 'file_url', 'filename'].every((name) => {
-                        const field = emitted(part, name);
-                        return field === undefined || typeof field === 'string';
-                    }) &&
-                    inputCacheBreakpoint(emitted(part, 'prompt_cache_breakpoint')));
-            }
-            default: {
-                return false;
-            }
-        }
-    });
-}
-// Accept only native reasoning fields that can be replayed as Responses input.
-function isNativeResponseReasoning(value) {
-    if (!native_response_message_isObj(value)) {
-        return false;
-    }
-    const status = emitted(value, 'status');
-    const content = emitted(value, 'content');
-    const encrypted_content = emitted(value, 'encrypted_content');
-    return (emitted(value, 'type') === 'reasoning' &&
-        typeof emitted(value, 'id') === 'string' &&
-        allEntries(emitted(value, 'summary'), (part) => native_response_message_isObj(part) && emitted(part, 'type') === 'summary_text' && typeof emitted(part, 'text') === 'string') &&
-        (content === undefined ||
-            allEntries(content, (part) => native_response_message_isObj(part) &&
-                emitted(part, 'type') === 'reasoning_text' &&
-                typeof emitted(part, 'text') === 'string')) &&
-        (encrypted_content === undefined ||
-            encrypted_content === null ||
-            typeof encrypted_content === 'string') &&
-        (status === undefined || status === 'completed' || status === 'incomplete' || status === 'in_progress'));
-}
-//# sourceMappingURL=native-response-message.mjs.map
 ;// ./node_modules/openai/helpers/computer.mjs
 /* unused harmony import specifier */ var computer_OpenAIError;
-/* unused harmony import specifier */ var toResponseInputItems;
+/* unused harmony import specifier */ var computer_toResponseInputItems;
 /* unused harmony import specifier */ var reportDiagnostic;
 /* unused harmony import specifier */ var computer_configuredOption;
 /* unused harmony import specifier */ var computer_isObjectPrototype;
@@ -147354,7 +148067,7 @@ class ComputerToolset {
                 throw new computer_OpenAIError('ComputerToolset.run reached maxSteps before executing another computer call.');
             }
             // Capture the native replay as it will be sent, before an action can change the environment.
-            const projected = toResponseInputItems(output);
+            const projected = computer_toResponseInputItems(output);
             computer_protectRunnerJSON(projected);
             // SAFETY: computerCalls validated every supported item; toResponseInputItems strips output-only fields.
             // oxlint-disable-next-line unicorn/prefer-structured-clone -- Replay must satisfy the native JSON encoder, not just be cloneable.
@@ -147399,7 +148112,7 @@ class ComputerToolset {
         const snapshot = ComputerToolset.validate(call);
         // Use the same native projection as run(), before any callback or effect.
         // SAFETY: Validation permits modern calls to omit only the legacy checklist required by the output type.
-        const projected = toResponseInputItems([snapshot]);
+        const projected = computer_toResponseInputItems([snapshot]);
         computer_protectRunnerJSON(projected);
         // SAFETY: The validated single computer call retains its native fields after projection.
         // oxlint-disable-next-line unicorn/prefer-structured-clone -- Direct replay must satisfy the native JSON encoder too.
