@@ -28,7 +28,7 @@
     "openai": "^7.71.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@typescript-eslint/eslint-plugin": "^8.75.0",
     "@typescript-eslint/parser": "^8.72.0",
     "@vercel/ncc": "^0.45.0",
