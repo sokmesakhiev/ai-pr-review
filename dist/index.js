@@ -117422,7 +117422,7 @@ function addRequestID(value, response) {
 //# sourceMappingURL=parse.mjs.map
 ;// ./node_modules/openai/version.mjs
 /** Version of the installed OpenAI SDK package. */
-const openai_version_VERSION = '7.73.0'; // x-release-please-version
+const openai_version_VERSION = '7.74.0'; // x-release-please-version
 //# sourceMappingURL=version.mjs.map
 ;// ./node_modules/openai/internal/detect-platform.mjs
 
@@ -117582,6 +117582,14 @@ const detect_platform_getPlatformHeaders = () => {
 };
 //# sourceMappingURL=detect-platform.mjs.map
 ;// ./node_modules/openai/internal/request-options.mjs
+// Carry the request callback across asynchronous preparation without modifying
+// the caller's rejection (which can be frozen, shared, or a primitive).
+class RequestPreparationFailure {
+    constructor(cause, onCallFinished) {
+        this.cause = cause;
+        this.onCallFinished = onCallFinished;
+    }
+}
 const jsonRequestBodyObservers = new WeakMap();
 /** Observes values produced by the actual JSON request serializer without changing them. */
 function observeJSONRequestBody(body, observer) {
@@ -120149,6 +120157,7 @@ function prepareX509ClientClone(inherited, overrides, credential, currentlyX509)
 
 
 
+
 const brand_privateStreamingFile = /* @__PURE__ */ Symbol('brand.privateStreamingFile');
 /**
  * Wrap a stream as an uploadable file without reading it into memory.
@@ -120296,10 +120305,7 @@ const uploads_maybeMultipartFormRequestOptions = async (opts, fetch, formOptions
     const finalizedOptions = opts.__metadata?.['finalizeMultipart'] === true
         ? { ...opts, __metadata: { ...opts.__metadata, finalizeMultipart: false } }
         : opts;
-    if (hasStreamingUploadableValue(opts.body)) {
-        return createStreamingFormRequestOptions(finalizedOptions, formOptions);
-    }
-    return { ...finalizedOptions, body: await uploads_createForm(finalizedOptions.body, fetch, formOptions) };
+    return await prepareMultipart(finalizedOptions, fetch, formOptions);
 };
 /**
  * Encodes a request body as multipart form data even when no file is present.
@@ -120307,12 +120313,22 @@ const uploads_maybeMultipartFormRequestOptions = async (opts, fetch, formOptions
  * Streaming uploads produce a lazy multipart `ReadableStream` and an explicit
  * boundary header; other values are materialized into platform `FormData`.
  */
-const uploads_multipartFormRequestOptions = async (opts, fetch, formOptions) => {
-    if (hasStreamingUploadableValue(opts.body)) {
-        return createStreamingFormRequestOptions(opts, formOptions);
+const uploads_multipartFormRequestOptions = (opts, fetch, formOptions) => prepareMultipart(opts, fetch, formOptions);
+async function prepareMultipart(opts, fetch, formOptions) {
+    const { onCallFinished } = opts;
+    try {
+        if (hasStreamingUploadableValue(opts.body)) {
+            return createStreamingFormRequestOptions(opts, formOptions);
+        }
+        return { ...opts, body: await uploads_createForm(opts.body, fetch, formOptions) };
     }
-    return { ...opts, body: await uploads_createForm(opts.body, fetch, formOptions) };
-};
+    catch (error) {
+        if (onCallFinished) {
+            throw new RequestPreparationFailure(error, onCallFinished);
+        }
+        throw error;
+    }
+}
 const uploads_supportsFormDataMap = /* @__PURE__ */ new WeakMap();
 /**
  * node-fetch doesn't support the global FormData object in recent node versions. Instead of sending
@@ -120884,29 +120900,25 @@ const path_createPathTagFunction = (pathEncoder = path_encodeURIPath) => functio
  */
 const utils_path_path = /* @__PURE__ */ path_createPathTagFunction(path_encodeURIPath);
 //# sourceMappingURL=path.mjs.map
-;// ./node_modules/openai/resources/chat/completions/messages.mjs
+;// ./node_modules/openai/internal/query-request-options.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-
-
-
-function resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
+const queryPositionKeys = [
     'headers',
     'maxRetries',
-    'stream',
+    'onRetry',
+    'onCallFinished',
     'timeout',
-    'httpAgent',
-    'fetchOptions',
     'signal',
     'idempotencyKey',
+    'query',
+];
+const explicitKeys = [
+    'method',
+    'path',
+    'body',
+    'stream',
+    'httpAgent',
+    'fetchOptions',
     'defaultBaseURL',
     '__metadata',
     '__binaryRequest',
@@ -120915,7 +120927,9 @@ const normalizeRequestOptionsForQueryKeys = new Set([
     '__streamMode',
     '__security',
     '__synthesizeEventData',
-]);
+];
+const allowedKeys = new Set(queryPositionKeys);
+const requestKeys = new Set([...queryPositionKeys, ...explicitKeys]);
 function normalizeRequestOptionsForQuery(value, queryKeys, options) {
     if (typeof value !== 'object' || value === null)
         return undefined;
@@ -120923,18 +120937,17 @@ function normalizeRequestOptionsForQuery(value, queryKeys, options) {
     // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
     const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
     const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
+    const requestOnly = keys.some((key) => requestKeys.has(key) && !queryKeys.includes(key));
     if (!requestOnly)
         return undefined;
     // Declared query fields, including stream, must use the query argument.
     // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
+    if (options !== undefined || keys.some((key) => !requestKeys.has(key) || queryKeys.includes(key))) {
         throw new TypeError('Query parameters and request options must be passed as separate arguments.');
     }
     // The query position must not gain authority to change the request destination
     // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
+    if (keys.some((key) => !allowedKeys.has(key))) {
         throw new TypeError('Pass transport overrides in the explicit request options argument.');
     }
     // Copy only the validated fields. Spreading value would reintroduce undefined
@@ -120945,14 +120958,24 @@ function normalizeRequestOptionsForQuery(value, queryKeys, options) {
         return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
     }));
 }
+//# sourceMappingURL=query-request-options.mjs.map
+;// ./node_modules/openai/resources/chat/completions/messages.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+
+
+
+function resolveResourceRequestOptions(options, buildOptions) {
+    return Promise.resolve(options).then(buildOptions);
+}
 /**
  * Given a list of messages comprising a conversation, the model will return a response.
  */
 class completions_messages_Messages extends resource_APIResource {
     list(completionID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -125542,64 +125565,12 @@ class ChatCompletionStreamingRunner extends ChatCompletionStream {
 
 
 
+
 function completions_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
 function withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const completions_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function completions_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => completions_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !completions_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Given a list of messages comprising a conversation, the model will return a response.
@@ -125650,9 +125621,9 @@ class completions_Completions extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = completions_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'metadata', 'model', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'metadata', 'model', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -125731,61 +125702,9 @@ chat_Chat.Completions = completions_Completions;
 
 
 
+
 function admin_api_keys_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const admin_api_keys_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function admin_api_keys_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => admin_api_keys_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !admin_api_keys_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class AdminAPIKeys extends resource_APIResource {
     /**
@@ -125824,9 +125743,9 @@ class AdminAPIKeys extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = admin_api_keys_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -125904,68 +125823,16 @@ class APIKeySettings extends resource_APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
+
 function audit_logs_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const audit_logs_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function audit_logs_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => audit_logs_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !audit_logs_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * List user actions and configuration changes within this organization.
  */
 class AuditLogs extends resource_APIResource {
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = audit_logs_normalizeRequestOptionsForQuery(query, [
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, [
             'actor_emails',
             'actor_ids',
             'after',
@@ -125977,8 +125844,8 @@ class AuditLogs extends resource_APIResource {
             'resource_ids',
             'tenant_only',
         ], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -125995,61 +125862,9 @@ class AuditLogs extends resource_APIResource {
 
 
 
+
 function certificates_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const certificates_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function certificates_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => certificates_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !certificates_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class certificates_Certificates extends resource_APIResource {
     /**
@@ -126074,9 +125889,9 @@ class certificates_Certificates extends resource_APIResource {
         })));
     }
     retrieve(certificateID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = certificates_normalizeRequestOptionsForQuery(query, ['include'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['include'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -126105,9 +125920,9 @@ class certificates_Certificates extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = certificates_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -126231,61 +126046,9 @@ class DataRetention extends resource_APIResource {
 
 
 
+
 function external_keys_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const external_keys_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function external_keys_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => external_keys_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !external_keys_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class organization_external_keys_ExternalKeys extends resource_APIResource {
     /**
@@ -126328,9 +126091,9 @@ class organization_external_keys_ExternalKeys extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = external_keys_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'purpose'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'purpose'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -126381,61 +126144,9 @@ class organization_external_keys_ExternalKeys extends resource_APIResource {
 
 
 
+
 function external_storage_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const external_storage_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function external_storage_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => external_storage_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !external_storage_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class ExternalStorage extends resource_APIResource {
     create(body, options) {
@@ -126463,9 +126174,9 @@ class ExternalStorage extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = external_storage_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'project_id'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'project_id'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -126519,61 +126230,9 @@ class ExternalStorage extends resource_APIResource {
 
 
 
+
 function invites_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const invites_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function invites_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => invites_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !invites_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class organization_invites_Invites extends resource_APIResource {
     /**
@@ -126620,9 +126279,9 @@ class organization_invites_Invites extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = invites_normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -126656,61 +126315,9 @@ class organization_invites_Invites extends resource_APIResource {
 
 
 
+
 function roles_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const roles_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function roles_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => roles_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !roles_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class Roles extends resource_APIResource {
     /**
@@ -126765,9 +126372,9 @@ class Roles extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = roles_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -126844,61 +126451,9 @@ class ServiceTierSettings extends resource_APIResource {
 
 
 
+
 function spend_alerts_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const spend_alerts_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function spend_alerts_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => spend_alerts_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !spend_alerts_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class SpendAlerts extends resource_APIResource {
     /**
@@ -126970,9 +126525,9 @@ class SpendAlerts extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = spend_alerts_normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -127334,61 +126889,9 @@ class Usage extends resource_APIResource {
 
 
 
+
 function groups_roles_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const groups_roles_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function groups_roles_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => groups_roles_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !groups_roles_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class roles_Roles extends resource_APIResource {
     /**
@@ -127430,9 +126933,9 @@ class roles_Roles extends resource_APIResource {
         })));
     }
     list(groupID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = groups_roles_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -127468,61 +126971,9 @@ class roles_Roles extends resource_APIResource {
 
 
 
+
 function users_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const users_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function users_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => users_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !users_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class groups_users_Users extends resource_APIResource {
     /**
@@ -127564,9 +127015,9 @@ class groups_users_Users extends resource_APIResource {
         })));
     }
     list(groupID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = users_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -127606,61 +127057,9 @@ class groups_users_Users extends resource_APIResource {
 
 
 
+
 function groups_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const groups_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function groups_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => groups_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !groups_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class Groups extends resource_APIResource {
     constructor() {
@@ -127721,9 +127120,9 @@ class Groups extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = groups_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -127758,61 +127157,9 @@ Groups.Roles = roles_Roles;
 
 
 
+
 function alert_rules_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const alert_rules_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function alert_rules_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => alert_rules_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !alert_rules_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class AlertRules extends resource_APIResource {
     /**
@@ -127876,9 +127223,9 @@ class AlertRules extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = alert_rules_normalizeRequestOptionsForQuery(query, ['enabled', 'limit', 'page', 'type'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['enabled', 'limit', 'page', 'type'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -127958,61 +127305,9 @@ Health.AlertRules = AlertRules;
 
 
 
+
 function api_keys_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const api_keys_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function api_keys_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => api_keys_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !api_keys_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class projects_api_keys_APIKeys extends resource_APIResource {
     /**
@@ -128083,9 +127378,9 @@ class projects_api_keys_APIKeys extends resource_APIResource {
         })));
     }
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = api_keys_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'owner_project_access', 'status'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'owner_project_access', 'status'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -128126,67 +127421,15 @@ class projects_api_keys_APIKeys extends resource_APIResource {
 
 
 
+
 function projects_certificates_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const projects_certificates_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function projects_certificates_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => projects_certificates_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !projects_certificates_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class projects_certificates_Certificates extends resource_APIResource {
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = projects_certificates_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -128404,67 +127647,15 @@ class ModelPermissions extends resource_APIResource {
 
 
 
+
 function rate_limits_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const rate_limits_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function rate_limits_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => rate_limits_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !rate_limits_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class projects_rate_limits_RateLimits extends resource_APIResource {
     listRateLimits(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = rate_limits_normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -128501,61 +127692,9 @@ class projects_rate_limits_RateLimits extends resource_APIResource {
 
 
 
+
 function projects_roles_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const projects_roles_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function projects_roles_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => projects_roles_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !projects_roles_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class projects_roles_Roles extends resource_APIResource {
     /**
@@ -128617,9 +127756,9 @@ class projects_roles_Roles extends resource_APIResource {
         })));
     }
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = projects_roles_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -128702,61 +127841,9 @@ class service_tier_settings_ServiceTierSettings extends resource_APIResource {
 
 
 
+
 function projects_spend_alerts_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const projects_spend_alerts_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function projects_spend_alerts_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => projects_spend_alerts_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !projects_spend_alerts_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class spend_alerts_SpendAlerts extends resource_APIResource {
     /**
@@ -128835,9 +127922,9 @@ class spend_alerts_SpendAlerts extends resource_APIResource {
         })));
     }
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = projects_spend_alerts_normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -129087,61 +128174,9 @@ class groups_roles_Roles extends resource_APIResource {
 
 
 
+
 function groups_groups_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const groups_groups_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function groups_groups_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => groups_groups_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !groups_groups_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class groups_Groups extends resource_APIResource {
     constructor() {
@@ -129188,9 +128223,9 @@ class groups_Groups extends resource_APIResource {
         })));
     }
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = groups_groups_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -129227,61 +128262,9 @@ groups_Groups.Roles = groups_roles_Roles;
 
 
 
+
 function health_alert_rules_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const health_alert_rules_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function health_alert_rules_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => health_alert_rules_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !health_alert_rules_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class alert_rules_AlertRules extends resource_APIResource {
     /**
@@ -129352,9 +128335,9 @@ class alert_rules_AlertRules extends resource_APIResource {
         })));
     }
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = health_alert_rules_normalizeRequestOptionsForQuery(query, ['enabled', 'limit', 'page', 'type'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['enabled', 'limit', 'page', 'type'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -129470,61 +128453,9 @@ class service_accounts_api_keys_APIKeys extends resource_APIResource {
 
 
 
+
 function service_accounts_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const service_accounts_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function service_accounts_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => service_accounts_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !service_accounts_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class projects_service_accounts_service_accounts_ServiceAccounts extends resource_APIResource {
     constructor() {
@@ -129591,9 +128522,9 @@ class projects_service_accounts_service_accounts_ServiceAccounts extends resourc
         })));
     }
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = service_accounts_normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -129726,61 +128657,9 @@ class users_roles_Roles extends resource_APIResource {
 
 
 
+
 function users_users_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const users_users_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function users_users_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => users_users_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !users_users_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class users_users_Users extends resource_APIResource {
     constructor() {
@@ -129847,9 +128726,9 @@ class users_users_Users extends resource_APIResource {
         })));
     }
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = users_users_normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -129919,61 +128798,9 @@ users_users_Users.Roles = users_roles_Roles;
 
 
 
+
 function projects_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const projects_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function projects_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => projects_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !projects_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class projects_Projects extends resource_APIResource {
     constructor() {
@@ -130049,9 +128876,9 @@ class projects_Projects extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = projects_normalizeRequestOptionsForQuery(query, ['after', 'include_archived', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'include_archived', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -130101,61 +128928,9 @@ projects_Projects.TextWatermarking = text_watermarking_TextWatermarking;
 
 
 
+
 function organization_users_roles_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const users_roles_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function users_roles_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => users_roles_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !users_roles_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class organization_users_roles_Roles extends resource_APIResource {
     /**
@@ -130197,9 +128972,9 @@ class organization_users_roles_Roles extends resource_APIResource {
         })));
     }
     list(userID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = users_roles_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -130237,61 +129012,9 @@ class organization_users_roles_Roles extends resource_APIResource {
 
 
 
+
 function organization_users_users_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const organization_users_users_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function organization_users_users_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => organization_users_users_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !organization_users_users_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class organization_users_users_Users extends resource_APIResource {
     constructor() {
@@ -130330,9 +129053,9 @@ class organization_users_users_Users extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = organization_users_users_normalizeRequestOptionsForQuery(query, ['after', 'emails', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'emails', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -130366,61 +129089,9 @@ organization_users_users_Users.Roles = organization_users_roles_Roles;
 
 
 
+
 function federation_rules_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const federation_rules_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function federation_rules_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => federation_rules_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !federation_rules_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class FederationRules extends resource_APIResource {
     /**
@@ -130486,9 +129157,9 @@ class FederationRules extends resource_APIResource {
         })));
     }
     list(workloadIdentityProviderID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = federation_rules_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'service_account_id'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'service_account_id'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -130526,61 +129197,9 @@ class FederationRules extends resource_APIResource {
 
 
 
+
 function workload_identity_providers_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const workload_identity_providers_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function workload_identity_providers_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => workload_identity_providers_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !workload_identity_providers_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class WorkloadIdentityProviders extends resource_APIResource {
     constructor() {
@@ -130646,9 +129265,9 @@ class WorkloadIdentityProviders extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = workload_identity_providers_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -130908,61 +129527,9 @@ class Translations extends resource_APIResource {
 
 
 
+
 function voice_consents_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const voice_consents_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function voice_consents_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => voice_consents_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !voice_consents_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Turn audio into text or text into audio.
@@ -131016,9 +129583,9 @@ class VoiceConsents extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = voice_consents_normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -131135,61 +129702,9 @@ Audio.VoiceConsents = VoiceConsents;
 
 
 
+
 function batches_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const batches_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function batches_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => batches_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !batches_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Create large batches of API requests to run asynchronously.
@@ -131212,9 +129727,9 @@ class resources_batches_Batches extends resource_APIResource {
         return this._client.get(utils_path_path `/batches/${batchID}`, batches_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = batches_normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -131240,61 +129755,9 @@ class resources_batches_Batches extends resource_APIResource {
 
 
 
+
 function assistants_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const assistants_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function assistants_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => assistants_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !assistants_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Build Assistants that can call models and use tools.
@@ -131339,9 +129802,9 @@ class Assistants extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = assistants_normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -131372,61 +129835,9 @@ class Assistants extends resource_APIResource {
 
 
 
+
 function invocations_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const invocations_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function invocations_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => invocations_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !invocations_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class Invocations extends resource_APIResource {
     /**
@@ -131468,9 +129879,9 @@ class Invocations extends resource_APIResource {
         })));
     }
     list(automationID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = invocations_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -131491,61 +129902,9 @@ class Invocations extends resource_APIResource {
 
 
 
+
 function automations_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const automations_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function automations_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => automations_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !automations_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class Automations extends resource_APIResource {
     constructor() {
@@ -131622,9 +129981,9 @@ class Automations extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = automations_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'session_id'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'session_id'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -131870,61 +130229,9 @@ class environments_files_Files extends resource_APIResource {
 
 
 
+
 function templates_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const templates_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function templates_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => templates_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !templates_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class Templates extends resource_APIResource {
     /**
@@ -131988,9 +130295,9 @@ class Templates extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = templates_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -132033,61 +130340,9 @@ class Templates extends resource_APIResource {
 
 
 
+
 function environments_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const environments_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function environments_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => environments_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !environments_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class environments_Environments extends resource_APIResource {
     constructor() {
@@ -132143,9 +130398,9 @@ class environments_Environments extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = environments_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'type'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'type'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -132174,67 +130429,15 @@ environments_Environments.Templates = Templates;
 
 
 
+
 function sessions_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const sessions_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function sessions_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => sessions_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !sessions_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class sessions_Sessions extends resource_APIResource {
     list(storeID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = sessions_normalizeRequestOptionsForQuery(query, ['limit', 'page'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['limit', 'page'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -132255,61 +130458,9 @@ class sessions_Sessions extends resource_APIResource {
 
 
 
+
 function history_stores_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const history_stores_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function history_stores_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => history_stores_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !history_stores_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class HistoryStores extends resource_APIResource {
     constructor() {
@@ -132374,9 +130525,9 @@ class HistoryStores extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = history_stores_normalizeRequestOptionsForQuery(query, ['limit', 'page'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['limit', 'page'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -132412,61 +130563,9 @@ HistoryStores.Sessions = sessions_Sessions;
 
 
 
+
 function notes_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const notes_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function notes_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => notes_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !notes_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class Notes extends resource_APIResource {
     /**
@@ -132535,9 +130634,9 @@ class Notes extends resource_APIResource {
         })));
     }
     list(storeID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = notes_normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -132579,61 +130678,9 @@ class Notes extends resource_APIResource {
 
 
 
+
 function memory_stores_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const memory_stores_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function memory_stores_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => memory_stores_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !memory_stores_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class memory_stores_MemoryStores extends resource_APIResource {
     constructor() {
@@ -132697,9 +130744,9 @@ class memory_stores_MemoryStores extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = memory_stores_normalizeRequestOptionsForQuery(query, ['limit', 'page'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['limit', 'page'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -132814,61 +130861,9 @@ _AgentResultArtifacts_resource = new WeakMap(), _AgentResultArtifacts_sessionID 
 
 
 
+
 function artifacts_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const artifacts_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function artifacts_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => artifacts_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !artifacts_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class artifacts_Artifacts extends resource_APIResource {
     /**
@@ -132893,9 +130888,9 @@ class artifacts_Artifacts extends resource_APIResource {
         })));
     }
     list(sessionID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = artifacts_normalizeRequestOptionsForQuery(query, ['after', 'environment_id', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'environment_id', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -133043,67 +131038,15 @@ class sessions_events_Events extends resource_APIResource {
 
 
 
+
 function items_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const items_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function items_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => items_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !items_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Items extends resource_APIResource {
     list(sessionID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = items_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -133122,67 +131065,15 @@ class Items extends resource_APIResource {
 
 
 
+
 function traces_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const traces_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function traces_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => traces_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !traces_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Traces extends resource_APIResource {
     list(sessionID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = traces_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -133344,61 +131235,9 @@ Turns.Items = turns_items_Items;
 
 
 
+
 function subagents_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const subagents_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function subagents_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => subagents_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !subagents_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class Subagents extends resource_APIResource {
     constructor() {
@@ -133428,9 +131267,9 @@ class Subagents extends resource_APIResource {
         })));
     }
     list(sessionID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = subagents_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -133490,61 +131329,9 @@ class sessions_turns_items_Items extends resource_APIResource {
 
 
 
+
 function turns_turns_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const turns_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function turns_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => turns_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !turns_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class turns_Turns extends resource_APIResource {
     constructor() {
@@ -133574,9 +131361,9 @@ class turns_Turns extends resource_APIResource {
         })));
     }
     list(sessionID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = turns_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -133633,6 +131420,7 @@ class TurnState {
     terminal(event, sessionID) {
         const type = event.type;
         return (event.type === 'agent.session.failed' ||
+            (event.type === 'agent.session.expired' && event.session.id === sessionID) ||
             (type === 'agent.session.budget_reached' &&
                 'session' in event &&
                 event.session?.id === sessionID &&
@@ -134585,64 +132373,12 @@ function captureCreationTools(body, options) {
 
 
 
+
 function sessions_sessions_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
 function sessions_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const sessions_sessions_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function sessions_sessions_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => sessions_sessions_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !sessions_sessions_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class sessions_sessions_Sessions extends resource_APIResource {
     constructor() {
@@ -134711,9 +132447,9 @@ class sessions_sessions_Sessions extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = sessions_sessions_normalizeRequestOptionsForQuery(query, ['after', 'agent_id', 'limit', 'metadata', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'agent_id', 'limit', 'metadata', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -134763,61 +132499,9 @@ sessions_sessions_Sessions.Turns = turns_Turns;
 
 
 
+
 function credentials_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const credentials_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function credentials_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => credentials_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !credentials_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class credentials_Credentials extends resource_APIResource {
     /**
@@ -134896,9 +132580,9 @@ class credentials_Credentials extends resource_APIResource {
         })));
     }
     list(vaultID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = credentials_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'metadata', 'order', 'status'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'metadata', 'order', 'status'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -134940,61 +132624,9 @@ class credentials_Credentials extends resource_APIResource {
 
 
 
+
 function vaults_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const vaults_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function vaults_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => vaults_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !vaults_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class vaults_Vaults extends resource_APIResource {
     constructor() {
@@ -135058,9 +132690,9 @@ class vaults_Vaults extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = vaults_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'metadata', 'order', 'status'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'metadata', 'order', 'status'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -135110,61 +132742,9 @@ vaults_Vaults.Credentials = credentials_Credentials;
 
 
 
+
 function agents_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const agents_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function agents_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => agents_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !agents_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class agents_Agents extends resource_APIResource {
     constructor() {
@@ -135229,9 +132809,9 @@ class agents_Agents extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = agents_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -135323,61 +132903,9 @@ class chatkit_sessions_Sessions extends resource_APIResource {
 
 
 
+
 function threads_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const threads_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function threads_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => threads_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !threads_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class threads_Threads extends resource_APIResource {
     /**
@@ -135397,9 +132925,9 @@ class threads_Threads extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = threads_normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order', 'user'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order', 'user'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -135428,9 +132956,9 @@ class threads_Threads extends resource_APIResource {
         })));
     }
     listItems(threadID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = threads_normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -135466,70 +132994,18 @@ ChatKit.Threads = threads_Threads;
 
 
 
+
 function input_items_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const input_items_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function input_items_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => input_items_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !input_items_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Create and manage model responses.
  */
 class InputItems extends resource_APIResource {
     list(responseID, params = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = input_items_normalizeRequestOptionsForQuery(params, ['after', 'betas', 'include', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(params, ['after', 'betas', 'include', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             params = {};
         }
         params = params;
@@ -135592,64 +133068,12 @@ class InputTokens extends resource_APIResource {
 
 
 
+
 function responses_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
 function responses_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const responses_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function responses_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => responses_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !responses_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Create and manage model responses.
@@ -135674,9 +133098,9 @@ class Responses extends resource_APIResource {
         }, { streamFromBody: true })));
     }
     retrieve(responseID, params = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = responses_normalizeRequestOptionsForQuery(params, ['betas', 'include', 'include_obfuscation', 'starting_after', 'stream'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(params, ['betas', 'include', 'include_obfuscation', 'starting_after', 'stream'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             params = {};
         }
         params = params;
@@ -135777,61 +133201,9 @@ Responses.InputTokens = InputTokens;
 
 
 
+
 function messages_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const messages_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function messages_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => messages_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !messages_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Build Assistants that can call models and use tools.
@@ -135880,9 +133252,9 @@ class threads_messages_Messages extends resource_APIResource {
         })));
     }
     list(threadID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = messages_normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order', 'run_id'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order', 'run_id'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -137231,64 +134603,12 @@ function AssistantStream_assertNever(_x) {
 
 
 
+
 function runs_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
 function runs_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const runs_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function runs_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => runs_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !runs_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Build Assistants that can call models and use tools.
@@ -137355,9 +134675,9 @@ class Runs extends resource_APIResource {
         })));
     }
     list(threadID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = runs_normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -137691,64 +135011,12 @@ class Content extends resource_APIResource {
 
 
 
+
 function files_files_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
 function files_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const files_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function files_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => files_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !files_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class files_files_Files extends resource_APIResource {
     constructor() {
@@ -137772,9 +135040,9 @@ class files_files_Files extends resource_APIResource {
         return this._client.get(utils_path_path `/containers/${container_id}/files/${fileID}`, files_files_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
     }
     list(containerID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = files_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -137806,61 +135074,9 @@ files_files_Files.Content = Content;
 
 
 
+
 function containers_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const containers_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function containers_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => containers_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !containers_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class Containers extends resource_APIResource {
     constructor() {
@@ -137884,9 +135100,9 @@ class Containers extends resource_APIResource {
         return this._client.get(utils_path_path `/containers/${containerID}`, containers_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = containers_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'name', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'name', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -137938,61 +135154,9 @@ class ContentProvenanceChecks extends resource_APIResource {
 
 
 
+
 function conversations_items_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const conversations_items_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function conversations_items_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => conversations_items_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !conversations_items_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Manage conversations and conversation items.
@@ -138022,9 +135186,9 @@ class conversations_items_Items extends resource_APIResource {
         })));
     }
     list(conversationID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = conversations_items_normalizeRequestOptionsForQuery(query, ['after', 'include', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'include', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -138237,61 +135401,9 @@ class OutputItems extends resource_APIResource {
 
 
 
+
 function runs_runs_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const runs_runs_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function runs_runs_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => runs_runs_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !runs_runs_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Manage and run evals in the OpenAI platform.
@@ -138335,9 +135447,9 @@ class runs_Runs extends resource_APIResource {
         return this._client.get(utils_path_path `/evals/${eval_id}/runs/${runID}`, runs_runs_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
     }
     list(evalID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = runs_runs_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'status'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'status'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -138383,61 +135495,9 @@ runs_Runs.OutputItems = OutputItems;
 
 
 
+
 function evals_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const evals_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function evals_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => evals_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !evals_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Manage and run evals in the OpenAI platform.
@@ -138499,9 +135559,9 @@ class Evals extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = evals_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'order_by'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'order_by'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -138563,61 +135623,9 @@ async function waitForFileProcessing(resource, id, pollInterval, maxWait) {
 
 
 
+
 function resources_files_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const resources_files_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function resources_files_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => resources_files_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !resources_files_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Files are used to upload documents that can be used with features like Assistants and Fine-tuning.
@@ -138662,9 +135670,9 @@ class resources_files_Files extends resource_APIResource {
         return this._client.get(utils_path_path `/files/${fileID}`, resources_files_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = resources_files_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'purpose'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'purpose'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -138783,61 +135791,9 @@ Alpha.Graders = Graders;
 
 
 
+
 function permissions_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const permissions_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function permissions_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => permissions_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !permissions_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Manage fine-tuning jobs to tailor a model to your specific training data.
@@ -138870,9 +135826,9 @@ class permissions_Permissions extends resource_APIResource {
         })));
     }
     retrieve(fineTunedModelCheckpoint, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = permissions_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'project_id'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'project_id'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -138883,9 +135839,9 @@ class permissions_Permissions extends resource_APIResource {
         })));
     }
     list(fineTunedModelCheckpoint, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = permissions_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'project_id'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'project_id'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -138941,70 +135897,18 @@ Checkpoints.Permissions = permissions_Permissions;
 
 
 
+
 function checkpoints_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const checkpoints_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function checkpoints_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => checkpoints_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !checkpoints_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Manage fine-tuning jobs to tailor a model to your specific training data.
  */
 class checkpoints_Checkpoints extends resource_APIResource {
     list(fineTuningJobID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = checkpoints_normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -139023,61 +135927,9 @@ class checkpoints_Checkpoints extends resource_APIResource {
 
 
 
+
 function jobs_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const jobs_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function jobs_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => jobs_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !jobs_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Manage fine-tuning jobs to tailor a model to your specific training data.
@@ -139127,9 +135979,9 @@ class Jobs extends resource_APIResource {
         return this._client.get(utils_path_path `/fine_tuning/jobs/${fineTuningJobID}`, jobs_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = jobs_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'metadata'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'metadata'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -139153,9 +136005,9 @@ class Jobs extends resource_APIResource {
         return this._client.post(utils_path_path `/fine_tuning/jobs/${fineTuningJobID}/cancel`, jobs_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
     }
     listEvents(fineTuningJobID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = jobs_normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -139803,70 +136655,18 @@ realtime_Realtime.Translations = translations_Translations;
 
 
 
+
 function responses_input_items_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const responses_input_items_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function responses_input_items_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => responses_input_items_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !responses_input_items_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Create and manage model responses.
  */
 class input_items_InputItems extends resource_APIResource {
     list(responseID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = responses_input_items_normalizeRequestOptionsForQuery(query, ['after', 'include', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'include', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -141987,64 +138787,12 @@ function finalizeResponse(snapshot, params, format) {
 
 
 
+
 function responses_responses_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
 function responses_responses_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const responses_responses_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function responses_responses_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => responses_responses_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !responses_responses_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * Create and manage model responses.
@@ -142064,9 +138812,9 @@ class responses_Responses extends resource_APIResource {
         });
     }
     retrieve(responseID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = responses_responses_normalizeRequestOptionsForQuery(query, ['include', 'include_obfuscation', 'starting_after', 'stream'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['include', 'include_obfuscation', 'starting_after', 'stream'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -142253,64 +139001,12 @@ class versions_content_Content extends resource_APIResource {
 
 
 
+
 function versions_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
 function versions_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const versions_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function versions_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => versions_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !versions_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class versions_versions_Versions extends resource_APIResource {
     constructor() {
@@ -142331,9 +139027,9 @@ class versions_versions_Versions extends resource_APIResource {
         return this._client.get(utils_path_path `/skills/${skill_id}/versions/${version}`, versions_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
     }
     list(skillID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = versions_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -142363,64 +139059,12 @@ versions_versions_Versions.Content = versions_content_Content;
 
 
 
+
 function skills_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
 function skills_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const skills_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function skills_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => skills_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !skills_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class resources_skills_skills_Skills extends resource_APIResource {
     constructor() {
@@ -142451,9 +139095,9 @@ class resources_skills_skills_Skills extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = skills_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -142763,61 +139407,9 @@ class FileBatches extends resource_APIResource {
 
 
 
+
 function vector_stores_files_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const vector_stores_files_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function vector_stores_files_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => vector_stores_files_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !vector_stores_files_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class vector_stores_files_Files extends resource_APIResource {
     /**
@@ -142857,9 +139449,9 @@ class vector_stores_files_Files extends resource_APIResource {
         })));
     }
     list(vectorStoreID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = vector_stores_files_normalizeRequestOptionsForQuery(query, ['after', 'before', 'filter', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'filter', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -142940,61 +139532,9 @@ class vector_stores_files_Files extends resource_APIResource {
 
 
 
+
 function vector_stores_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const vector_stores_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function vector_stores_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => vector_stores_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !vector_stores_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class VectorStores extends resource_APIResource {
     constructor() {
@@ -143035,9 +139575,9 @@ class VectorStores extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = vector_stores_normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -143082,64 +139622,12 @@ VectorStores.FileBatches = FileBatches;
 
 
 
+
 function videos_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
 }
 function videos_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const videos_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function videos_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => videos_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !videos_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 /**
  * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
@@ -143162,9 +139650,9 @@ class Videos extends resource_APIResource {
         return this._client.get(utils_path_path `/videos/${videoID}`, videos_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = videos_normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -143191,9 +139679,9 @@ class Videos extends resource_APIResource {
         return this._client.post('/videos/characters', videos_resolveResourceRequestOptions(options, (options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     downloadContent(videoID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = videos_normalizeRequestOptionsForQuery(query, ['variant'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['variant'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -143394,61 +139882,9 @@ var _Webhooks_instances, _Webhooks_validateSecret, _Webhooks_getRequiredHeader;
 
 
 
+
 function webhooks_resolveResourceRequestOptions(options, buildOptions) {
     return Promise.resolve(options).then(buildOptions);
-}
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const webhooks_normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__streamMode',
-    '__security',
-    '__synthesizeEventData',
-]);
-function webhooks_normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => webhooks_normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !webhooks_normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
 class webhooks_webhooks_Webhooks extends resource_APIResource {
     constructor() {
@@ -143505,9 +139941,9 @@ class webhooks_webhooks_Webhooks extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = webhooks_normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
@@ -144675,7 +141111,7 @@ function configureProvider(provider) {
 //# sourceMappingURL=provider.mjs.map
 ;// ./node_modules/openai/client.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-var _OpenAI_instances, client_a, _OpenAI_encoder, _OpenAI_x509Authentication, _OpenAI_x509Credential, _OpenAI_x509Fetch, _OpenAI_explicitDataResidency, _OpenAI_responseAttempts, _OpenAI_sanitizedLoggers, _OpenAI_baseURLOverridden, _OpenAI_normalizeRetries, _OpenAI_isSensitiveLogKey, _OpenAI_sanitizeLogValue, _OpenAI_sanitizeLogger;
+var _OpenAI_instances, client_a, _OpenAI_encoder, _OpenAI_x509Authentication, _OpenAI_x509Credential, _OpenAI_x509Fetch, _OpenAI_explicitDataResidency, _OpenAI_failedTokenAcquisitions, _OpenAI_responseAttempts, _OpenAI_sanitizedLoggers, _OpenAI_baseURLOverridden, _OpenAI_normalizeRetries, _OpenAI_isSensitiveLogKey, _OpenAI_sanitizeLogValue, _OpenAI_sanitizeLogger;
 
 
 
@@ -144784,6 +141220,8 @@ class OpenAI {
         _OpenAI_x509Fetch.set(this, void 0);
         // Preserve an explicit global selection without storing a second routing URL.
         _OpenAI_explicitDataResidency.set(this, false);
+        // Bridge the existing auth and transport hooks without exposing telemetry in their arguments.
+        _OpenAI_failedTokenAcquisitions.set(this, void 0);
         _OpenAI_responseAttempts.set(this, new WeakMap());
         this._apiKeyInvocation = 0;
         this._lastCachedAPIKeyInvocation = 0;
@@ -145266,16 +141704,57 @@ class OpenAI {
         }));
     }
     request(options, remainingRetries = null) {
-        const authentication = __classPrivateFieldGet(this, _OpenAI_x509Authentication, "f") ?? this._workloadIdentityAuth;
-        const request = authentication instanceof X509WorkloadIdentityAuth
-            ? Promise.resolve(options).then((resolved) => authentication.runRequest(() => this.makeRequest(resolved, remainingRetries, undefined), this))
-            : this.makeRequest(options, remainingRetries, undefined);
+        const request = this.startRequest(options, remainingRetries);
         return this.responsePromise(request);
+    }
+    async startRequest(input, remainingRetries) {
+        const started = performance.now();
+        let observer;
+        try {
+            const options = await input;
+            const onRetry = options.onRetry ?? this._options.onRetry;
+            const onCallFinished = options.onCallFinished ?? this._options.onCallFinished;
+            if (onRetry || onCallFinished)
+                observer = new CallObserver(started, onRetry, onCallFinished);
+            const authentication = __classPrivateFieldGet(this, _OpenAI_x509Authentication, "f") ?? this._workloadIdentityAuth;
+            const send = () => this.makeRequest(options, remainingRetries, undefined, observer);
+            return await (authentication instanceof X509WorkloadIdentityAuth
+                ? authentication.runRequest(send, this)
+                : send());
+        }
+        catch (error) {
+            // Multipart preparation can reject before the request options resolve.
+            // Notify the original request observer and preserve the caller's rejection.
+            const failure = error instanceof RequestPreparationFailure ? error : undefined;
+            const cause = failure ? failure.cause : error;
+            if (!observer) {
+                const onCallFinished = failure?.onCallFinished ?? this._options.onCallFinished;
+                if (onCallFinished)
+                    observer = new CallObserver(started, undefined, onCallFinished);
+            }
+            observer?.failed(cause);
+            throw cause;
+        }
     }
     responsePromise(request, parse = (client, props) => this.parseResponseWithTimeout(client, props)) {
         const promise = new api_promise_APIPromise(this, request, (client, props) => {
-            const resume = __classPrivateFieldGet(this, _OpenAI_responseAttempts, "f").get(props.controller)?.continueRequest;
-            return resume ? resume(() => parse(client, props)) : parse(client, props);
+            const attempt = __classPrivateFieldGet(this, _OpenAI_responseAttempts, "f").get(props.controller);
+            const resume = attempt?.continueRequest;
+            const result = resume ? resume(() => parse(client, props)) : parse(client, props);
+            const observer = attempt?.observer;
+            if (!observer)
+                return result;
+            return result.then((data) => {
+                observer.finish('success');
+                return data;
+            }, (error) => {
+                observer.failed(error);
+                throw error;
+            });
+        });
+        promise.asResponse = () => request.then((props) => {
+            __classPrivateFieldGet(this, _OpenAI_responseAttempts, "f").get(props.controller)?.observer?.finish('success');
+            return props.response;
         });
         // A body timeout can retry after the original raw response has arrived. Wait for
         // parsing before selecting the response so withResponse() reports the retry.
@@ -145343,6 +141822,12 @@ class OpenAI {
                     throw abortError();
                 }
                 if (!timedOut) {
+                    // A hook can replace the signal used by fetch. Preserve the reader's
+                    // original rejection and distinguish it from the SDK's own timeout.
+                    const signal = props.requestSignal;
+                    if (attempt?.observer && signal?.aborted && (error === signal.reason || errors_isAbortError(error))) {
+                        attempt.observer.finish('cancelled');
+                    }
                     if (x509Authentication && error instanceof SyntaxError) {
                         throw new SyntaxError('X.509 workload identity API response contains invalid JSON.');
                     }
@@ -145354,17 +141839,22 @@ class OpenAI {
                     throw error;
                 }
                 const retriesRemaining = attempt?.retriesRemaining ?? 0;
-                if (!retriesRemaining ||
-                    attempt?.hasStreamingBody ||
-                    props.options.__metadata?.['hasStreamingBody'] ||
-                    (globalThis.ReadableStream &&
-                        props.options.body instanceof globalThis.ReadableStream) ||
-                    (typeof props.options.body === 'object' &&
-                        props.options.body !== null &&
-                        (Symbol.asyncIterator in props.options.body ||
-                            (Symbol.iterator in props.options.body &&
-                                'next' in props.options.body &&
-                                typeof props.options.body.next === 'function')))) {
+                // A hook may have replaced the body after encoding. Keep the timeout decision and summary in sync.
+                const hasStreamingBody = attempt?.hasStreamingBody ||
+                    (retriesRemaining > 0 &&
+                        (props.options.__metadata?.['hasStreamingBody'] ||
+                            (globalThis.ReadableStream &&
+                                props.options.body instanceof globalThis.ReadableStream) ||
+                            (typeof props.options.body === 'object' &&
+                                props.options.body !== null &&
+                                (Symbol.asyncIterator in props.options.body ||
+                                    (Symbol.iterator in props.options.body &&
+                                        'next' in props.options.body &&
+                                        typeof props.options.body.next === 'function')))));
+                if (!retriesRemaining || hasStreamingBody) {
+                    if (attempt?.observer) {
+                        attempt.observer.stopReason = hasStreamingBody ? 'streaming_body' : 'retries_exhausted';
+                    }
                     throw new error_APIConnectionTimeoutError();
                 }
                 if (timer !== undefined)
@@ -145372,7 +141862,7 @@ class OpenAI {
                 if (abortListener)
                     callerSignal?.removeEventListener('abort', abortListener);
                 abortListener = undefined;
-                const next = await this.retryRequest(props.options, retriesRemaining, props.retryOfRequestLogID ?? props.requestLogID, undefined, props.requestSignal);
+                const next = await this.retryRequest(props.options, retriesRemaining, props.retryOfRequestLogID ?? props.requestLogID, attempt?.observer, 'timeout', undefined, props.requestSignal);
                 Object.assign(props, next);
             }
             finally {
@@ -145423,8 +141913,7 @@ class OpenAI {
             deadline.abort();
         }
     }
-    async makeRequest(optionsInput, retriesRemaining, retryOfRequestLogID) {
-        const options = await optionsInput;
+    async makeRequest(options, retriesRemaining, retryOfRequestLogID, observer) {
         const maxRetries = __classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_normalizeRetries).call(this, options.maxRetries ?? this.maxRetries);
         if (retriesRemaining == null) {
             retriesRemaining = maxRetries;
@@ -145481,11 +141970,13 @@ class OpenAI {
         }
         catch (error) {
             x509Authentication?.retireRequestBody();
-            if (x509Authentication &&
-                retriesRemaining &&
-                !options.__metadata?.['hasStreamingBody'] &&
-                X509WorkloadIdentityAuth.isRetryableFailure(error)) {
-                return await this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? 'x509-token-exchange', X509WorkloadIdentityAuth.retryHeaders(error));
+            if (x509Authentication && X509WorkloadIdentityAuth.isRetryableFailure(error)) {
+                const streaming = options.__metadata?.['hasStreamingBody'];
+                if (retriesRemaining && !streaming) {
+                    return await this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? 'x509-token-exchange', observer, 'authentication', X509WorkloadIdentityAuth.retryHeaders(error));
+                }
+                if (observer)
+                    observer.stopReason = streaming ? 'streaming_body' : 'retries_exhausted';
             }
             throw error;
         }
@@ -145507,6 +141998,11 @@ class OpenAI {
             }
             catch (error) {
                 if (!providerAuthStartedAt || !isProviderTimeoutError(error)) {
+                    // A provider loaded from another SDK copy has its own error classes.
+                    // Both copies observe the same caller and prepared request signals.
+                    if (observer && (options.signal?.aborted || req.signal?.aborted)) {
+                        observer.finish('cancelled');
+                    }
                     throw error;
                 }
                 providerAuthTimeout = error;
@@ -145549,8 +142045,21 @@ class OpenAI {
         }
         const fetchWithAuth = x509Authentication ? client_a.prototype.fetchWithAuth : this.fetchWithAuth;
         x509Authentication?.releaseRequestBody(req.body);
-        const response = providerAuthTimeout ??
-            (await fetchWithAuth.call(this, url, req, remainingTimeout, controller, security).catch(castToError));
+        let response;
+        let tokenFailed;
+        try {
+            response =
+                providerAuthTimeout ??
+                    (await fetchWithAuth.call(this, url, req, remainingTimeout, controller, security).catch(castToError));
+        }
+        finally {
+            // A custom dispatch hook can throw before returning a promise. Count that
+            // invocation without converting its exception into a retryable rejection.
+            tokenFailed =
+                __classPrivateFieldGet(this, _OpenAI_failedTokenAcquisitions, "f")?.delete(controller) === true && response instanceof globalThis.Error;
+            if (!providerAuthTimeout && !tokenFailed)
+                observer?.sent();
+        }
         const headersTime = Date.now();
         if (response instanceof globalThis.Error) {
             const retryMessage = `retrying, ${retriesRemaining} attempts remaining`;
@@ -145563,9 +142072,8 @@ class OpenAI {
             // others do not provide enough information to distinguish timeouts from other connection errors
             const isTimeout = errors_isAbortError(response) ||
                 /timed? ?out/i.test(String(response) + ('cause' in response ? String(response.cause) : ''));
-            if (retriesRemaining &&
-                !hasStreamingBody &&
-                (!x509Authentication || x509_transport_state_isTransientX509ConnectionError(response))) {
+            const shouldRetry = !x509Authentication || x509_transport_state_isTransientX509ConnectionError(response);
+            if (retriesRemaining && !hasStreamingBody && shouldRetry) {
                 loggerFor(this).info(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - ${retryMessage}`);
                 loggerFor(this).debug(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} (${retryMessage})`, formatRequestDetails({
                     retryOfRequestLogID,
@@ -145573,11 +142081,20 @@ class OpenAI {
                     durationMs: headersTime - startTime,
                     message: x509Authentication ? 'X.509 workload identity API connection failed.' : response.message,
                 }));
-                return this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? requestLogID, undefined, req.signal);
+                return this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? requestLogID, observer, tokenFailed ? 'authentication' : isTimeout ? 'timeout' : 'connection', undefined, req.signal);
             }
-            const terminalMessage = hasStreamingBody
-                ? 'error; streaming body cannot be retried'
-                : 'error; no more retries left';
+            if (observer) {
+                observer.stopReason = !shouldRetry
+                    ? 'non_retryable'
+                    : hasStreamingBody
+                        ? 'streaming_body'
+                        : 'retries_exhausted';
+            }
+            const terminalMessage = !shouldRetry
+                ? 'error; not retryable'
+                : hasStreamingBody
+                    ? 'error; streaming body cannot be retried'
+                    : 'error; no more retries left';
             loggerFor(this).info(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - ${terminalMessage}`);
             loggerFor(this).debug(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} (${terminalMessage})`, formatRequestDetails({
                 retryOfRequestLogID,
@@ -145613,6 +142130,7 @@ class OpenAI {
                 cause: response,
             });
         }
+        observer?.received(response);
         const specialHeaders = [...response.headers.entries()]
             .filter(([name]) => name === 'x-request-id')
             .map(([name, value]) => ', ' + name + ': ' + JSON.stringify(value))
@@ -145626,13 +142144,12 @@ class OpenAI {
             if (rejectedX509Credential) {
                 x509Authentication.invalidateToken();
             }
-            if (response.status === 401 &&
+            const canRefreshWorkloadToken = response.status === 401 &&
                 (x509Authentication || this._workloadIdentityAuth) &&
                 security.bearerAuth &&
                 (!x509Authentication || x509Authentication.usedWorkloadToken(options)) &&
-                (!x509Authentication || retriesRemaining > 0) &&
-                !hasStreamingBody &&
-                !options.__metadata?.['workloadIdentityTokenRefreshed']) {
+                !options.__metadata?.['workloadIdentityTokenRefreshed'];
+            if (canRefreshWorkloadToken && (!x509Authentication || retriesRemaining > 0) && !hasStreamingBody) {
                 if (x509Authentication) {
                     void shims_CancelReadableStream(response.body).catch(() => undefined);
                 }
@@ -145647,7 +142164,7 @@ class OpenAI {
                         workloadIdentityTokenRefreshed: true,
                     },
                 };
-                return this.makeRequest(replayOptions, x509Authentication ? retriesRemaining - 1 : retriesRemaining, retryOfRequestLogID ?? requestLogID);
+                return this.makeRequest(replayOptions, x509Authentication ? retriesRemaining - 1 : retriesRemaining, retryOfRequestLogID ?? requestLogID, observer);
             }
             const shouldRetry = rejectedX509Credential && options.__metadata?.['workloadIdentityTokenRefreshed']
                 ? false
@@ -145669,9 +142186,18 @@ class OpenAI {
                     headers: response.headers,
                     durationMs: headersTime - startTime,
                 }));
-                return this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? requestLogID, response.headers, req.signal);
+                return this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? requestLogID, observer, 'http', response.headers, req.signal);
             }
-            const retryMessage = shouldRetry
+            // A 401 may allow a token refresh even when ordinary HTTP policy denies a retry.
+            const retryable = shouldRetry || canRefreshWorkloadToken;
+            if (observer) {
+                observer.stopReason = !retryable
+                    ? 'non_retryable'
+                    : hasStreamingBody
+                        ? 'streaming_body'
+                        : 'retries_exhausted';
+            }
+            const retryMessage = retryable
                 ? hasStreamingBody
                     ? `error; streaming body cannot be retried`
                     : `error; no more retries left`
@@ -145707,6 +142233,7 @@ class OpenAI {
             timeout,
             retriesRemaining,
             hasStreamingBody,
+            ...(observer ? { observer } : {}),
             ...(x509Authentication ? { authentication: x509Authentication } : {}),
             helperMethod: options.__metadata?.['helperMethod'],
             ...(continueRequest ? { continueRequest } : {}),
@@ -145727,10 +142254,7 @@ class OpenAI {
             : { method: 'get', path, ...opts });
     }
     requestAPIList(Page, options) {
-        const authentication = __classPrivateFieldGet(this, _OpenAI_x509Authentication, "f") ?? this._workloadIdentityAuth;
-        const request = authentication instanceof X509WorkloadIdentityAuth
-            ? Promise.resolve(options).then((resolved) => authentication.runRequest(() => this.makeRequest(resolved, null, undefined), this))
-            : this.makeRequest(options, null, undefined);
+        const request = this.startRequest(options, null);
         const page = new pagination_PagePromise(this, request, Page);
         const guarded = this.responsePromise(request, async (client, props) => {
             const body = await this.parseResponseWithTimeout(client, props);
@@ -145739,6 +142263,7 @@ class OpenAI {
         page.then = guarded.then.bind(guarded);
         page.catch = guarded.catch.bind(guarded);
         page.finally = guarded.finally.bind(guarded);
+        page.asResponse = guarded.asResponse.bind(guarded);
         page.withResponse = guarded.withResponse.bind(guarded);
         page._thenUnwrap = guarded._thenUnwrap.bind(guarded);
         return page;
@@ -145751,8 +142276,14 @@ class OpenAI {
             const headers = init.headers;
             const authHeader = headers.get('Authorization');
             if (authHeader === `Bearer ${WORKLOAD_IDENTITY_API_KEY_PLACEHOLDER}`) {
-                const token = await this._workloadIdentityAuth.getToken();
-                headers.set('Authorization', `Bearer ${token}`);
+                try {
+                    const token = await this._workloadIdentityAuth.getToken();
+                    headers.set('Authorization', `Bearer ${token}`);
+                }
+                catch (error) {
+                    (__classPrivateFieldSet(this, _OpenAI_failedTokenAcquisitions, __classPrivateFieldGet(this, _OpenAI_failedTokenAcquisitions, "f") ?? new WeakSet(), "f")).add(controller);
+                    throw error;
+                }
             }
         }
         const fetchWithTimeout = __classPrivateFieldGet(this, _OpenAI_x509Fetch, "f") ? client_a.prototype.fetchWithTimeout : this.fetchWithTimeout;
@@ -145816,19 +142347,22 @@ class OpenAI {
             return true;
         return false;
     }
-    async retryRequest(options, retriesRemaining, requestLogID, responseHeaders, requestSignal = options.signal) {
+    async retryRequest(options, retriesRemaining, requestLogID, observer, reason, responseHeaders, requestSignal = options.signal) {
         let timeoutMillis;
+        let delaySource = 'backoff';
         // Note the `retry-after-ms` header may not be standard, but is a good idea and we'd like proactive support for it.
         const retryAfterMillisHeader = responseHeaders?.get('retry-after-ms');
         if (retryAfterMillisHeader) {
             const timeoutMs = parseFloat(retryAfterMillisHeader);
             if (!Number.isNaN(timeoutMs)) {
                 timeoutMillis = timeoutMs;
+                delaySource = 'retry-after-ms';
             }
         }
         // About the Retry-After header: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Retry-After
         const retryAfterHeader = responseHeaders?.get('retry-after');
         if (retryAfterHeader && timeoutMillis === undefined) {
+            delaySource = 'retry-after';
             const timeoutSeconds = parseFloat(retryAfterHeader);
             if (!Number.isNaN(timeoutSeconds)) {
                 timeoutMillis = timeoutSeconds * 1000;
@@ -145837,6 +142371,7 @@ class OpenAI {
                 timeoutMillis = Date.parse(retryAfterHeader) - Date.now();
             }
         }
+        const serverDelayMs = timeoutMillis;
         // If the API asks us to wait a certain amount of time, just do what it
         // says, but otherwise calculate a default
         if (timeoutMillis === undefined ||
@@ -145844,6 +142379,7 @@ class OpenAI {
             timeoutMillis < 0 ||
             timeoutMillis > 60 * 1000) {
             const maxRetries = __classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_normalizeRetries).call(this, options.maxRetries ?? this.maxRetries);
+            delaySource = 'backoff';
             timeoutMillis = this.calculateDefaultRetryTimeoutMillis(retriesRemaining, maxRetries);
         }
         const x509Authentication = __classPrivateFieldGet(this, _OpenAI_x509Authentication, "f");
@@ -145853,23 +142389,38 @@ class OpenAI {
                 throw new error_APIConnectionTimeoutError();
             }
         }
-        if (x509Authentication) {
-            await x509Authentication.waitForRetry(timeoutMillis, x509Authentication.effectiveSignal());
+        if (observer && !requestSignal?.aborted && !options.signal?.aborted) {
+            // A legacy 401 can replay once without consuming a retry. X.509 uses the regular budget.
+            const canReplay401 = this._workloadIdentityAuth &&
+                !x509Authentication &&
+                (options.__security ?? { bearerAuth: true }).bearerAuth &&
+                !options.__metadata?.['workloadIdentityTokenRefreshed'];
+            const remainingSends = retriesRemaining + (canReplay401 ? 1 : 0);
+            observer.scheduled(reason, remainingSends, serverDelayMs, timeoutMillis, delaySource);
         }
-        else {
-            const retrySignals = requestSignal === options.signal ? [requestSignal] : [requestSignal, options.signal];
-            try {
-                await sleep_sleep(timeoutMillis, ...retrySignals);
+        const waitStarted = observer ? performance.now() : 0;
+        try {
+            if (x509Authentication) {
+                await x509Authentication.waitForRetry(timeoutMillis, x509Authentication.effectiveSignal());
             }
-            catch (error) {
-                const abortedSignal = retrySignals.find((signal) => signal?.aborted);
-                if (abortedSignal) {
-                    throw this._makeUserAbortError(abortedSignal);
+            else {
+                const retrySignals = requestSignal === options.signal ? [requestSignal] : [requestSignal, options.signal];
+                try {
+                    await sleep_sleep(timeoutMillis, ...retrySignals);
                 }
-                throw error;
+                catch (error) {
+                    const abortedSignal = retrySignals.find((signal) => signal?.aborted);
+                    if (abortedSignal) {
+                        throw this._makeUserAbortError(abortedSignal);
+                    }
+                    throw error;
+                }
             }
         }
-        return this.makeRequest(options, retriesRemaining - 1, requestLogID);
+        finally {
+            observer?.waited(waitStarted);
+        }
+        return this.makeRequest(options, retriesRemaining - 1, requestLogID, observer);
     }
     calculateDefaultRetryTimeoutMillis(retriesRemaining, maxRetries) {
         const initialRetryDelay = 0.5;
@@ -146175,7 +142726,7 @@ class OpenAI {
         }
     }
 }
-client_a = OpenAI, _OpenAI_encoder = new WeakMap(), _OpenAI_x509Authentication = new WeakMap(), _OpenAI_x509Credential = new WeakMap(), _OpenAI_x509Fetch = new WeakMap(), _OpenAI_explicitDataResidency = new WeakMap(), _OpenAI_responseAttempts = new WeakMap(), _OpenAI_instances = new WeakSet(), _OpenAI_baseURLOverridden = function _OpenAI_baseURLOverridden() {
+client_a = OpenAI, _OpenAI_encoder = new WeakMap(), _OpenAI_x509Authentication = new WeakMap(), _OpenAI_x509Credential = new WeakMap(), _OpenAI_x509Fetch = new WeakMap(), _OpenAI_explicitDataResidency = new WeakMap(), _OpenAI_failedTokenAcquisitions = new WeakMap(), _OpenAI_responseAttempts = new WeakMap(), _OpenAI_instances = new WeakSet(), _OpenAI_baseURLOverridden = function _OpenAI_baseURLOverridden() {
     return (__classPrivateFieldGet(this, _OpenAI_explicitDataResidency, "f") ||
         this._provider !== undefined ||
         this.baseURL !== 'https://api.openai.com/v1');
@@ -146588,6 +143139,81 @@ function isUndiciDispatcherVersionMismatchError(error) {
         current = err.cause;
     }
     return false;
+}
+function notifyObserver(callback, event) {
+    if (!callback)
+        return;
+    try {
+        // Observe rejected promises without waiting for telemetry or changing the call's result.
+        void Promise.resolve(callback(Object.freeze(event))).catch(() => { });
+    }
+    catch {
+        // Observers may also throw synchronously.
+    }
+}
+// Per logical call, never stored on reusable request options or sent over the wire.
+class CallObserver {
+    constructor(started, onRetry, onCallFinished) {
+        this.callId = uuid_uuid4();
+        this.attemptsSent = 0;
+        this.totalWaitMs = 0;
+        this.status = null;
+        this.requestId = null;
+        this.finished = false;
+        this.stopReason = 'error';
+        this.started = started;
+        this.onRetry = onRetry;
+        this.onCallFinished = onCallFinished;
+    }
+    sent() {
+        this.attemptsSent++;
+        this.status = null;
+        this.requestId = null;
+    }
+    received(response) {
+        this.status = response.status;
+        this.requestId = response.headers.get('x-request-id');
+    }
+    scheduled(reason, remainingSends, serverDelayMs, plannedDelayMs, delaySource) {
+        if (this.finished || !this.onRetry)
+            return;
+        notifyObserver(this.onRetry, {
+            callId: this.callId,
+            attempt: this.attemptsSent,
+            nextAttempt: this.attemptsSent + 1,
+            maxAttempts: this.attemptsSent + remainingSends,
+            reason,
+            status: this.status,
+            requestId: this.requestId,
+            serverDelayMs: serverDelayMs !== undefined && Number.isFinite(serverDelayMs) ? serverDelayMs : null,
+            plannedDelayMs,
+            delaySource,
+        });
+    }
+    waited(started) {
+        this.totalWaitMs += performance.now() - started;
+    }
+    failed(error) {
+        this.finish(error instanceof error_APIUserAbortError ? 'cancelled' : 'error');
+    }
+    finish(outcome) {
+        if (this.finished)
+            return;
+        this.finished = true;
+        if (!this.onCallFinished)
+            return;
+        notifyObserver(this.onCallFinished, {
+            callId: this.callId,
+            outcome,
+            stopReason: outcome === 'error' ? this.stopReason : outcome,
+            attemptsSent: this.attemptsSent,
+            retriesSent: Math.max(0, this.attemptsSent - 1),
+            status: this.status,
+            requestId: this.requestId,
+            totalWaitMs: this.totalWaitMs,
+            elapsedMs: performance.now() - this.started,
+        });
+    }
 }
 //# sourceMappingURL=client.mjs.map
 ;// ./node_modules/openai/internal/native-response-message.mjs
