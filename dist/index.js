@@ -116539,6 +116539,72 @@ function lineEndingLength(buffer, index) {
     return 0;
 }
 //# sourceMappingURL=line.mjs.map
+;// ./node_modules/openai/internal/stream-utils.mjs
+/** Only undecorated SDK JSON decoders produce exclusively enumerable, cloneable wire data. */
+const jsonStreams = new WeakSet();
+/**
+ * Exposes a readable stream as an async iterator across runtimes with different
+ * built-in stream iteration support.
+ *
+ * Existing async iterators are reused; async-iterable streams that are not
+ * themselves iterators are converted through `Symbol.asyncIterator`. Iterator
+ * results without their own async-iterator method are adapted while preserving
+ * cancellation and error propagation. Streams without built-in iteration are
+ * locked with `getReader()` until iteration completes, fails, or is canceled.
+ * Returning early cancels a fallback stream and releases its reader lock.
+ *
+ * Adapted from https://github.com/MattiasBuelens/web-streams-polyfill/pull/122#issuecomment-1627354490.
+ */
+function stream_utils_ReadableStreamToAsyncIterable(stream) {
+    if (stream[Symbol.asyncIterator]) {
+        if (typeof stream.next === 'function') {
+            return stream;
+        }
+        const iterator = stream[Symbol.asyncIterator]();
+        if (typeof iterator[Symbol.asyncIterator] === 'function') {
+            return iterator;
+        }
+        const iterableIterator = {
+            next: iterator.next.bind(iterator),
+            [Symbol.asyncIterator]() {
+                return this;
+            },
+        };
+        if (typeof iterator.return === 'function') {
+            iterableIterator.return = iterator.return.bind(iterator);
+        }
+        if (typeof iterator.throw === 'function') {
+            iterableIterator.throw = iterator.throw.bind(iterator);
+        }
+        return iterableIterator;
+    }
+    const reader = stream.getReader();
+    return {
+        async next() {
+            try {
+                const result = await reader.read();
+                if (result?.done) {
+                    reader.releaseLock();
+                } // release lock when stream becomes closed
+                return result;
+            }
+            catch (e) {
+                reader.releaseLock(); // release lock when stream becomes errored
+                throw e;
+            }
+        },
+        async return() {
+            const cancelPromise = reader.cancel();
+            reader.releaseLock();
+            await cancelPromise;
+            return { done: true, value: undefined };
+        },
+        [Symbol.asyncIterator]() {
+            return this;
+        },
+    };
+}
+//# sourceMappingURL=stream-utils.mjs.map
 ;// ./node_modules/openai/internal/utils/log.mjs
 
 const levelNumbers = {
@@ -116693,6 +116759,7 @@ var _Stream_instances, streaming_Stream_client, _Stream_isTeeBranch, _Stream_can
 
 
 
+
 function isTransportAbortError(error) {
     return !(error instanceof error_APIError) && errors_isAbortError(error);
 }
@@ -116830,7 +116897,9 @@ class streaming_Stream {
                 }
             }
         }
-        return new streaming_Stream(iterator, controller, client);
+        const stream = new streaming_Stream(iterator, controller, client);
+        jsonStreams.add(stream);
+        return stream;
     }
     /**
      * Generates a Stream from a newline-separated ReadableStream
@@ -116926,7 +116995,9 @@ class streaming_Stream {
                 }
             }
         }
-        return new streaming_Stream(iterator, controller, client);
+        const stream = new streaming_Stream(iterator, controller, client);
+        jsonStreams.add(stream);
+        return stream;
     }
     /** Starts consuming this stream; attempting to consume it again throws. */
     [(streaming_Stream_client = new WeakMap(), _Stream_isTeeBranch = new WeakMap(), _Stream_instances = new WeakSet(), Symbol.asyncIterator)]() {
@@ -116937,6 +117008,7 @@ class streaming_Stream {
      */
     __betaTransformIterator(transform) {
         this.iterator = transform(this.iterator.bind(this));
+        jsonStreams.delete(this);
     }
     /**
      * Splits the stream into two streams which can be
@@ -117177,11 +117249,11 @@ async function* streaming_iterSSEMessages(response, controller) {
     let failed = false;
     try {
         source.start();
-        for await (const sseChunk of iterSSEChunks(source.iterator)) {
+        for await (const lines of iterSSELines(source.iterator, lineDecoder, signal)) {
             if (signal.aborted) {
                 return;
             }
-            for (const line of lineDecoder.decode(sseChunk)) {
+            for (const line of lines) {
                 if (signal.aborted) {
                     return;
                 }
@@ -117225,13 +117297,15 @@ async function* streaming_iterSSEMessages(response, controller) {
 }
 // A `\r\n\r\n` separator may retain up to three bytes from the previous chunk.
 const DOUBLE_NEWLINE_DELIMITER_MAX_OVERLAP_BYTES = 3;
-/**
- * Given an async iterable iterator, iterates over it and yields full
- * SSE chunks, i.e. yields when a double new-line is encountered.
- *
- * @yields {Uint8Array} A complete SSE chunk.
- */
-async function* iterSSEChunks(iterator) {
+const SSE_BUFFER_BYTES = 64 * 1024;
+// Keep temporary views and old backing buffers out of the suspended generator.
+function resizeSSEBuffer(data, start, end, capacity) {
+    const next = new Uint8Array(capacity);
+    next.set(data.subarray(start, end));
+    return next;
+}
+// Decode only one record at a time, even if a chunk contains many events.
+async function* iterSSELines(iterator, decoder, signal) {
     let data = new Uint8Array();
     let dataStart = 0;
     let dataEnd = 0;
@@ -117257,9 +117331,8 @@ async function* iterSSEChunks(iterator) {
                 data.copyWithin(0, dataStart, dataEnd);
             }
             else {
-                const newData = new Uint8Array(Math.max(data.length * 2, bufferedLength + binaryChunk.length));
-                newData.set(data.subarray(dataStart, dataEnd));
-                data = newData;
+                const capacity = Math.max(data.length * 2, bufferedLength + binaryChunk.length);
+                data = resizeSSEBuffer(data, dataStart, dataEnd, capacity);
             }
             searchStartIndex -= dataStart;
             dataStart = 0;
@@ -117270,14 +117343,27 @@ async function* iterSSEChunks(iterator) {
         let patternIndex;
         while ((patternIndex = line_findDoubleNewlineIndex(data.subarray(searchStartIndex, dataEnd))) !== -1) {
             patternIndex += searchStartIndex;
-            yield data.slice(dataStart, patternIndex);
+            if (signal.aborted) {
+                return;
+            }
+            // Leave room to grow and avoid repeatedly moving a large packed tail.
+            const remaining = dataEnd - patternIndex;
+            const shrink = data.length > SSE_BUFFER_BYTES * 2 && remaining <= data.length / 4;
+            // A view is safe only if we retire the buffer before any further writes.
+            const lines = decoder.decode(shrink ? data.subarray(dataStart, patternIndex) : data.slice(dataStart, patternIndex));
             dataStart = patternIndex;
+            if (shrink) {
+                data = resizeSSEBuffer(data, dataStart, dataEnd, Math.max(SSE_BUFFER_BYTES, remaining * 2));
+                dataStart = 0;
+                dataEnd = remaining;
+            }
             searchStartIndex = dataStart;
+            yield lines;
         }
         searchStartIndex = Math.max(dataStart, dataEnd - DOUBLE_NEWLINE_DELIMITER_MAX_OVERLAP_BYTES);
     }
-    if (dataEnd > dataStart) {
-        yield data.slice(dataStart, dataEnd);
+    if (!signal.aborted && dataEnd > dataStart) {
+        yield decoder.decode(data.subarray(dataStart, dataEnd));
     }
 }
 class streaming_SSEDecoder {
@@ -117422,7 +117508,7 @@ function addRequestID(value, response) {
 //# sourceMappingURL=parse.mjs.map
 ;// ./node_modules/openai/version.mjs
 /** Version of the installed OpenAI SDK package. */
-const openai_version_VERSION = '7.74.1'; // x-release-please-version
+const openai_version_VERSION = '7.79.0'; // x-release-please-version
 //# sourceMappingURL=version.mjs.map
 ;// ./node_modules/openai/internal/detect-platform.mjs
 
@@ -118079,6 +118165,7 @@ function utils_decode(str, _, charset) {
     }
 }
 const utils_limit = 1024;
+const needsEncoding = /[^a-zA-Z0-9._~-]/;
 const utils_encode = (str, _defaultEncoder, charset, _kind, format) => {
     // This code was originally written by Brian White for the io.js core querystring library.
     // It has been adapted here for stricter adherence to RFC 3986
@@ -118094,6 +118181,10 @@ const utils_encode = (str, _defaultEncoder, charset, _kind, format) => {
     }
     if (charset === 'iso-8859-1') {
         return escape(string).replace(/%u[0-9a-f]{4}/gi, ($0) => '%26%23' + Number.parseInt($0.slice(2), 16) + '%3B');
+    }
+    // Common keys and IDs are already RFC 3986 unreserved. Bound the extra scan on long values.
+    if (string.length <= 256 && !needsEncoding.test(string)) {
+        return string;
     }
     let out = '';
     for (let j = 0; j < string.length;) {
@@ -119097,17 +119188,14 @@ function* headers_iterateHeaders(headers) {
         if (typeof name !== 'string')
             throw new TypeError('expected header name to be a string');
         const values = isReadonlyArray(row[1]) ? row[1] : [row[1]];
-        let didClear = false;
+        let replace = shouldClear;
         for (const value of values) {
             if (value === undefined)
                 continue;
-            // Objects keys always overwrite older headers, they never append.
-            // Yield a null to clear the header before adding the new values.
-            if (shouldClear && !didClear) {
-                didClear = true;
-                yield [name, null];
-            }
-            yield [name, value];
+            // The first defined value of each object key replaces even a differently cased
+            // key in this layer. Subsequent values and repeated iterable entries append.
+            yield [name, value, replace];
+            replace = false;
         }
     }
 }
@@ -119115,18 +119203,19 @@ const headers_buildHeaders = (newHeaders) => {
     const targetHeaders = new Headers();
     const nullHeaders = new Set();
     for (const headers of newHeaders) {
+        if (!headers)
+            continue;
         const seenHeaders = new Set();
-        for (const [name, value] of headers_iterateHeaders(headers)) {
+        for (const [name, value, replace] of headers_iterateHeaders(headers)) {
             if (!httpTokenHeaderName.test(name)) {
                 throw new TypeError(`Header name must be a valid HTTP token ["${name}"]`);
             }
             const lowerName = name.toLowerCase();
-            if (!seenHeaders.has(lowerName)) {
+            if (replace || value === null || !seenHeaders.has(lowerName)) {
                 targetHeaders.delete(lowerName);
                 seenHeaders.add(lowerName);
             }
             if (value === null) {
-                targetHeaders.delete(lowerName);
                 nullHeaders.add(lowerName);
             }
             else {
@@ -120965,9 +121054,6 @@ function normalizeRequestOptionsForQuery(value, queryKeys, options) {
 
 
 
-function resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Given a list of messages comprising a conversation, the model will return a response.
  */
@@ -120979,7 +121065,7 @@ class completions_messages_Messages extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/chat/completions/${completionID}/messages`, (CursorPage), resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/chat/completions/${completionID}/messages`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -125566,9 +125652,6 @@ class ChatCompletionStreamingRunner extends ChatCompletionStream {
 
 
 
-function completions_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 function withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
@@ -125582,14 +125665,15 @@ class completions_Completions extends resource_APIResource {
     }
     create(body, options) {
         return this._client
-            .post('/chat/completions', completions_resolveResourceRequestOptions(options, (options) => withBodyFinalization({ body, ...options, stream: body.stream ?? false, __security: { bearerAuth: true } }, { streamFromBody: true })))
+            .post('/chat/completions', Promise.resolve(options).then((options) => withBodyFinalization({ body, ...options, stream: body.stream ?? false, __security: { bearerAuth: true } }, { streamFromBody: true })))
             ._thenUnwrap((result, props) => props.options.stream
             ? normalizeChatCompletionStream(result)
             : result);
     }
     /**
-     * Get a stored chat completion. Only Chat Completions that have been created with
-     * the `store` parameter set to `true` will be returned.
+     * Get a chat completion stored with `store: true` or by default through your
+     * project's
+     * [API call logging setting](https://developers.openai.com/api/docs/guides/your-data#v1chatcompletions).
      *
      * @example
      * ```ts
@@ -125598,12 +125682,14 @@ class completions_Completions extends resource_APIResource {
      * ```
      */
     retrieve(completionID, options) {
-        return this._client.get(utils_path_path `/chat/completions/${completionID}`, completions_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/chat/completions/${completionID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
-     * Modify a stored chat completion. Only Chat Completions that have been created
-     * with the `store` parameter set to `true` can be modified. Currently, the only
-     * supported modification is to update the `metadata` field.
+     * Update the `metadata` field of a stored chat completion. This is the only field
+     * you can modify.
      *
      * @example
      * ```ts
@@ -125614,7 +125700,7 @@ class completions_Completions extends resource_APIResource {
      * ```
      */
     update(completionID, body, options) {
-        return this._client.post(utils_path_path `/chat/completions/${completionID}`, completions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/chat/completions/${completionID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -125627,15 +125713,14 @@ class completions_Completions extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/chat/completions', (CursorPage), completions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/chat/completions', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
         })));
     }
     /**
-     * Delete a stored chat completion. Only Chat Completions that have been created
-     * with the `store` parameter set to `true` can be deleted.
+     * Delete a stored chat completion.
      *
      * @example
      * ```ts
@@ -125644,7 +125729,10 @@ class completions_Completions extends resource_APIResource {
      * ```
      */
     delete(completionID, options) {
-        return this._client.delete(utils_path_path `/chat/completions/${completionID}`, completions_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.delete(utils_path_path `/chat/completions/${completionID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     parse(body, options) {
         validateInputTools(body.tools);
@@ -125703,9 +125791,6 @@ chat_Chat.Completions = completions_Completions;
 
 
 
-function admin_api_keys_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class AdminAPIKeys extends resource_APIResource {
     /**
      * Create an organization admin API key
@@ -125719,7 +125804,7 @@ class AdminAPIKeys extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/admin_api_keys', admin_api_keys_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/admin_api_keys', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -125737,7 +125822,7 @@ class AdminAPIKeys extends resource_APIResource {
      * ```
      */
     retrieve(keyID, options) {
-        return this._client.get(utils_path_path `/organization/admin_api_keys/${keyID}`, admin_api_keys_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/admin_api_keys/${keyID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -125749,7 +125834,7 @@ class AdminAPIKeys extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/admin_api_keys', (CursorPage), admin_api_keys_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/admin_api_keys', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -125767,7 +125852,7 @@ class AdminAPIKeys extends resource_APIResource {
      * ```
      */
     delete(keyID, options) {
-        return this._client.delete(utils_path_path `/organization/admin_api_keys/${keyID}`, admin_api_keys_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/admin_api_keys/${keyID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -125777,9 +125862,6 @@ class AdminAPIKeys extends resource_APIResource {
 ;// ./node_modules/openai/resources/admin/organization/api-key-settings.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
-function api_key_settings_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class APIKeySettings extends resource_APIResource {
     /**
      * Retrieve the organization policy for creating new project-attached keys.
@@ -125791,7 +125873,7 @@ class APIKeySettings extends resource_APIResource {
      * ```
      */
     retrieve(options) {
-        return this._client.get('/organization/api_key_settings', api_key_settings_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/api_key_settings', Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -125811,7 +125893,7 @@ class APIKeySettings extends resource_APIResource {
      * ```
      */
     update(body, options) {
-        return this._client.post('/organization/api_key_settings', api_key_settings_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/api_key_settings', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -125824,9 +125906,6 @@ class APIKeySettings extends resource_APIResource {
 
 
 
-function audit_logs_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * List user actions and configuration changes within this organization.
  */
@@ -125849,7 +125928,7 @@ class AuditLogs extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/audit_logs', (ConversationCursorPage), audit_logs_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/audit_logs', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -125863,9 +125942,6 @@ class AuditLogs extends resource_APIResource {
 
 
 
-function certificates_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class certificates_Certificates extends resource_APIResource {
     /**
      * Upload a certificate to the organization. This does **not** automatically
@@ -125882,7 +125958,7 @@ class certificates_Certificates extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/certificates', certificates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/certificates', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -125895,7 +125971,7 @@ class certificates_Certificates extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.get(utils_path_path `/organization/certificates/${certificateID}`, certificates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/certificates/${certificateID}`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -125913,7 +125989,7 @@ class certificates_Certificates extends resource_APIResource {
      * ```
      */
     update(certificateID, body, options) {
-        return this._client.post(utils_path_path `/organization/certificates/${certificateID}`, certificates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/certificates/${certificateID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -125926,7 +126002,7 @@ class certificates_Certificates extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/certificates', (ConversationCursorPage), certificates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/certificates', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -125946,7 +126022,7 @@ class certificates_Certificates extends resource_APIResource {
      * ```
      */
     delete(certificateID, options) {
-        return this._client.delete(utils_path_path `/organization/certificates/${certificateID}`, certificates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/certificates/${certificateID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -125967,7 +126043,7 @@ class certificates_Certificates extends resource_APIResource {
      * ```
      */
     activate(body, options) {
-        return this._client.getAPIList('/organization/certificates/activate', (pagination_Page), certificates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/certificates/activate', (pagination_Page), Promise.resolve(options).then((options) => ({
             body,
             method: 'post',
             ...options,
@@ -125990,7 +126066,7 @@ class certificates_Certificates extends resource_APIResource {
      * ```
      */
     deactivate(body, options) {
-        return this._client.getAPIList('/organization/certificates/deactivate', (pagination_Page), certificates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/certificates/deactivate', (pagination_Page), Promise.resolve(options).then((options) => ({
             body,
             method: 'post',
             ...options,
@@ -126002,9 +126078,6 @@ class certificates_Certificates extends resource_APIResource {
 ;// ./node_modules/openai/resources/admin/organization/data-retention.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
-function data_retention_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class DataRetention extends resource_APIResource {
     /**
      * Retrieves organization data retention controls.
@@ -126016,7 +126089,7 @@ class DataRetention extends resource_APIResource {
      * ```
      */
     retrieve(options) {
-        return this._client.get('/organization/data_retention', data_retention_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/data_retention', Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126033,7 +126106,7 @@ class DataRetention extends resource_APIResource {
      * ```
      */
     update(body, options) {
-        return this._client.post('/organization/data_retention', data_retention_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/data_retention', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126047,9 +126120,6 @@ class DataRetention extends resource_APIResource {
 
 
 
-function external_keys_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class organization_external_keys_ExternalKeys extends resource_APIResource {
     /**
      * Add an external key config for an organization
@@ -126067,7 +126137,7 @@ class organization_external_keys_ExternalKeys extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/external_keys', external_keys_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/external_keys', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126085,7 +126155,7 @@ class organization_external_keys_ExternalKeys extends resource_APIResource {
      * ```
      */
     retrieve(externalKeyID, options) {
-        return this._client.get(utils_path_path `/organization/external_keys/${externalKeyID}`, external_keys_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/external_keys/${externalKeyID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126097,7 +126167,7 @@ class organization_external_keys_ExternalKeys extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/external_keys', (CursorPage), external_keys_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/external_keys', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126115,7 +126185,7 @@ class organization_external_keys_ExternalKeys extends resource_APIResource {
      * ```
      */
     delete(externalKeyID, options) {
-        return this._client.delete(utils_path_path `/organization/external_keys/${externalKeyID}`, external_keys_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/external_keys/${externalKeyID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126132,7 +126202,7 @@ class organization_external_keys_ExternalKeys extends resource_APIResource {
      * ```
      */
     validate(externalKeyID, options) {
-        return this._client.post(utils_path_path `/organization/external_keys/${externalKeyID}/validate`, external_keys_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/external_keys/${externalKeyID}/validate`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126145,12 +126215,9 @@ class organization_external_keys_ExternalKeys extends resource_APIResource {
 
 
 
-function external_storage_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class ExternalStorage extends resource_APIResource {
     create(body, options) {
-        return this._client.post('/organization/external_storage', external_storage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/external_storage', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126168,7 +126235,7 @@ class ExternalStorage extends resource_APIResource {
      * ```
      */
     retrieve(externalStorageID, options) {
-        return this._client.get(utils_path_path `/organization/external_storage/${externalStorageID}`, external_storage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/external_storage/${externalStorageID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126180,7 +126247,7 @@ class ExternalStorage extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/external_storage', (CursorPage), external_storage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/external_storage', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126201,7 +126268,7 @@ class ExternalStorage extends resource_APIResource {
      * ```
      */
     delete(externalStorageID, options) {
-        return this._client.delete(utils_path_path `/organization/external_storage/${externalStorageID}`, external_storage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/external_storage/${externalStorageID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126218,7 +126285,7 @@ class ExternalStorage extends resource_APIResource {
      * ```
      */
     validate(externalStorageID, options) {
-        return this._client.post(utils_path_path `/organization/external_storage/${externalStorageID}/validate`, external_storage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/external_storage/${externalStorageID}/validate`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126231,9 +126298,6 @@ class ExternalStorage extends resource_APIResource {
 
 
 
-function invites_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class organization_invites_Invites extends resource_APIResource {
     /**
      * Create an invite for a user to the organization. The invite must be accepted by
@@ -126255,7 +126319,7 @@ class organization_invites_Invites extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/invites', invites_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/invites', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126273,7 +126337,7 @@ class organization_invites_Invites extends resource_APIResource {
      * ```
      */
     retrieve(inviteID, options) {
-        return this._client.get(utils_path_path `/organization/invites/${inviteID}`, invites_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/invites/${inviteID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126285,7 +126349,7 @@ class organization_invites_Invites extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/invites', (ConversationCursorPage), invites_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/invites', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126303,7 +126367,7 @@ class organization_invites_Invites extends resource_APIResource {
      * ```
      */
     delete(inviteID, options) {
-        return this._client.delete(utils_path_path `/organization/invites/${inviteID}`, invites_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/invites/${inviteID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126316,9 +126380,6 @@ class organization_invites_Invites extends resource_APIResource {
 
 
 
-function roles_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Roles extends resource_APIResource {
     /**
      * Creates a custom role for the organization.
@@ -126332,7 +126393,7 @@ class Roles extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/roles', roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/roles', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126349,7 +126410,7 @@ class Roles extends resource_APIResource {
      * ```
      */
     retrieve(roleID, options) {
-        return this._client.get(utils_path_path `/organization/roles/${roleID}`, roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126365,7 +126426,7 @@ class Roles extends resource_APIResource {
      * ```
      */
     update(roleID, body, options) {
-        return this._client.post(utils_path_path `/organization/roles/${roleID}`, roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126378,7 +126439,7 @@ class Roles extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/roles', (NextCursorPage), roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/roles', (NextCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126395,7 +126456,7 @@ class Roles extends resource_APIResource {
      * ```
      */
     delete(roleID, options) {
-        return this._client.delete(utils_path_path `/organization/roles/${roleID}`, roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126405,9 +126466,6 @@ class Roles extends resource_APIResource {
 ;// ./node_modules/openai/resources/admin/organization/service-tier-settings.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
-function service_tier_settings_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class ServiceTierSettings extends resource_APIResource {
     /**
      * Retrieve the enabled tiers for the organization bound to the Admin API key.
@@ -126419,7 +126477,7 @@ class ServiceTierSettings extends resource_APIResource {
      * ```
      */
     retrieve(options) {
-        return this._client.get('/organization/service_tier_settings', service_tier_settings_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/service_tier_settings', Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126438,7 +126496,7 @@ class ServiceTierSettings extends resource_APIResource {
      * ```
      */
     update(body, options) {
-        return this._client.post('/organization/service_tier_settings', service_tier_settings_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/service_tier_settings', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126452,9 +126510,6 @@ class ServiceTierSettings extends resource_APIResource {
 
 
 
-function spend_alerts_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class SpendAlerts extends resource_APIResource {
     /**
      * Creates an organization spend alert.
@@ -126474,7 +126529,7 @@ class SpendAlerts extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/spend_alerts', spend_alerts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/spend_alerts', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126492,7 +126547,7 @@ class SpendAlerts extends resource_APIResource {
      * ```
      */
     retrieve(alertID, options) {
-        return this._client.get(utils_path_path `/organization/spend_alerts/${alertID}`, spend_alerts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/spend_alerts/${alertID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126518,7 +126573,7 @@ class SpendAlerts extends resource_APIResource {
      * ```
      */
     update(alertID, body, options) {
-        return this._client.post(utils_path_path `/organization/spend_alerts/${alertID}`, spend_alerts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/spend_alerts/${alertID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126531,7 +126586,7 @@ class SpendAlerts extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/spend_alerts', (ConversationCursorPage), spend_alerts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/spend_alerts', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126549,7 +126604,7 @@ class SpendAlerts extends resource_APIResource {
      * ```
      */
     delete(alertID, options) {
-        return this._client.delete(utils_path_path `/organization/spend_alerts/${alertID}`, spend_alerts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/spend_alerts/${alertID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126559,9 +126614,6 @@ class SpendAlerts extends resource_APIResource {
 ;// ./node_modules/openai/resources/admin/organization/spend-limit.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
-function spend_limit_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class SpendLimit extends resource_APIResource {
     /**
      * Get the organization's hard spend limit.
@@ -126573,7 +126625,7 @@ class SpendLimit extends resource_APIResource {
      * ```
      */
     retrieve(options) {
-        return this._client.get('/organization/spend_limit', spend_limit_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/spend_limit', Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126592,7 +126644,7 @@ class SpendLimit extends resource_APIResource {
      * ```
      */
     update(body, options) {
-        return this._client.post('/organization/spend_limit', spend_limit_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/spend_limit', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126608,7 +126660,7 @@ class SpendLimit extends resource_APIResource {
      * ```
      */
     delete(options) {
-        return this._client.delete('/organization/spend_limit', spend_limit_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete('/organization/spend_limit', Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126618,9 +126670,6 @@ class SpendLimit extends resource_APIResource {
 ;// ./node_modules/openai/resources/admin/organization/text-watermarking.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
-function text_watermarking_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class TextWatermarking extends resource_APIResource {
     /**
      * Get the organization's default text watermarking model selection. Available only
@@ -126634,15 +126683,21 @@ class TextWatermarking extends resource_APIResource {
      * ```
      */
     retrieve(options) {
-        return this._client.get('/organization/text_watermarking', text_watermarking_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/text_watermarking', Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
     }
     /**
-     * Replace the organization's default text watermarking model selection. Available
-     * only to organizations enabled for text watermarking. Otherwise, returns HTTP 403
-     * with code text_watermarking_unavailable, even with a valid Admin API key.
+     * Replace the organization's default text watermarking model selection. The bare
+     * model ID covers every `service_tier` except `ultrafast`, including `default`,
+     * `flex`, `fast`, and `priority`. For `auto`, the resolved tier determines the
+     * selection. To enable both regular and ultrafast requests where supported, send
+     * `{"enabled_model_ids": ["gpt-6.2-sol", "gpt-6.2-sol (ultrafast)"]}`. Use the
+     * suffix only in watermarking settings. Keep the bare model ID in generation
+     * requests. Available only to organizations enabled for text watermarking.
+     * Otherwise, returns HTTP 403 with code text_watermarking_unavailable, even with a
+     * valid Admin API key.
      *
      * @example
      * ```ts
@@ -126651,7 +126706,7 @@ class TextWatermarking extends resource_APIResource {
      * ```
      */
     update(body, options) {
-        return this._client.post('/organization/text_watermarking', text_watermarking_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/text_watermarking', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126662,9 +126717,6 @@ class TextWatermarking extends resource_APIResource {
 ;// ./node_modules/openai/resources/admin/organization/usage.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
-function usage_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Usage extends resource_APIResource {
     /**
      * Get audio speeches usage details for the organization.
@@ -126678,7 +126730,7 @@ class Usage extends resource_APIResource {
      * ```
      */
     audioSpeeches(query, options) {
-        return this._client.get('/organization/usage/audio_speeches', usage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/usage/audio_speeches', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126696,7 +126748,7 @@ class Usage extends resource_APIResource {
      * ```
      */
     audioTranscriptions(query, options) {
-        return this._client.get('/organization/usage/audio_transcriptions', usage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/usage/audio_transcriptions', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126714,7 +126766,7 @@ class Usage extends resource_APIResource {
      * ```
      */
     codeInterpreterSessions(query, options) {
-        return this._client.get('/organization/usage/code_interpreter_sessions', usage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/usage/code_interpreter_sessions', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126732,7 +126784,7 @@ class Usage extends resource_APIResource {
      * ```
      */
     completions(query, options) {
-        return this._client.get('/organization/usage/completions', usage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/usage/completions', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126750,7 +126802,7 @@ class Usage extends resource_APIResource {
      * ```
      */
     costs(query, options) {
-        return this._client.get('/organization/costs', usage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/costs', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126768,7 +126820,7 @@ class Usage extends resource_APIResource {
      * ```
      */
     decisions(query, options) {
-        return this._client.get('/organization/usage/decisions', usage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/usage/decisions', Promise.resolve(options).then((options) => ({
             query: Object.fromEntries(Object.entries(query).filter(([, value]) => value !== null)),
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126786,7 +126838,7 @@ class Usage extends resource_APIResource {
      * ```
      */
     embeddings(query, options) {
-        return this._client.get('/organization/usage/embeddings', usage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/usage/embeddings', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126804,7 +126856,7 @@ class Usage extends resource_APIResource {
      * ```
      */
     fileSearchCalls(query, options) {
-        return this._client.get('/organization/usage/file_search_calls', usage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/usage/file_search_calls', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126822,7 +126874,7 @@ class Usage extends resource_APIResource {
      * ```
      */
     images(query, options) {
-        return this._client.get('/organization/usage/images', usage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/usage/images', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126840,7 +126892,7 @@ class Usage extends resource_APIResource {
      * ```
      */
     moderations(query, options) {
-        return this._client.get('/organization/usage/moderations', usage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/usage/moderations', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126858,7 +126910,7 @@ class Usage extends resource_APIResource {
      * ```
      */
     vectorStores(query, options) {
-        return this._client.get('/organization/usage/vector_stores', usage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/usage/vector_stores', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126876,7 +126928,7 @@ class Usage extends resource_APIResource {
      * ```
      */
     webSearchCalls(query, options) {
-        return this._client.get('/organization/usage/web_search_calls', usage_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization/usage/web_search_calls', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126890,9 +126942,6 @@ class Usage extends resource_APIResource {
 
 
 
-function groups_roles_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class roles_Roles extends resource_APIResource {
     /**
      * Assigns an organization role to a group within the organization.
@@ -126907,7 +126956,7 @@ class roles_Roles extends resource_APIResource {
      * ```
      */
     create(groupID, body, options) {
-        return this._client.post(utils_path_path `/organization/groups/${groupID}/roles`, groups_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/groups/${groupID}/roles`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126927,7 +126976,7 @@ class roles_Roles extends resource_APIResource {
      */
     retrieve(roleID, params, options) {
         const { group_id } = params;
-        return this._client.get(utils_path_path `/organization/groups/${group_id}/roles/${roleID}`, groups_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/groups/${group_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126939,7 +126988,7 @@ class roles_Roles extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/organization/groups/${groupID}/roles`, (NextCursorPage), groups_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/organization/groups/${groupID}/roles`, (NextCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -126959,7 +127008,7 @@ class roles_Roles extends resource_APIResource {
      */
     delete(roleID, params, options) {
         const { group_id } = params;
-        return this._client.delete(utils_path_path `/organization/groups/${group_id}/roles/${roleID}`, groups_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/groups/${group_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -126972,9 +127021,6 @@ class roles_Roles extends resource_APIResource {
 
 
 
-function users_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class groups_users_Users extends resource_APIResource {
     /**
      * Adds a user to a group.
@@ -126989,7 +127035,7 @@ class groups_users_Users extends resource_APIResource {
      * ```
      */
     create(groupID, body, options) {
-        return this._client.post(utils_path_path `/organization/groups/${groupID}/users`, users_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/groups/${groupID}/users`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127009,7 +127055,7 @@ class groups_users_Users extends resource_APIResource {
      */
     retrieve(userID, params, options) {
         const { group_id } = params;
-        return this._client.get(utils_path_path `/organization/groups/${group_id}/users/${userID}`, users_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/groups/${group_id}/users/${userID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127021,7 +127067,7 @@ class groups_users_Users extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/organization/groups/${groupID}/users`, (NextCursorPage), users_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/organization/groups/${groupID}/users`, (NextCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127041,7 +127087,7 @@ class groups_users_Users extends resource_APIResource {
      */
     delete(userID, params, options) {
         const { group_id } = params;
-        return this._client.delete(utils_path_path `/organization/groups/${group_id}/users/${userID}`, users_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/groups/${group_id}/users/${userID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127058,9 +127104,6 @@ class groups_users_Users extends resource_APIResource {
 
 
 
-function groups_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Groups extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -127078,7 +127121,7 @@ class Groups extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/groups', groups_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/groups', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127096,7 +127139,7 @@ class Groups extends resource_APIResource {
      * ```
      */
     retrieve(groupID, options) {
-        return this._client.get(utils_path_path `/organization/groups/${groupID}`, groups_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/groups/${groupID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127113,7 +127156,7 @@ class Groups extends resource_APIResource {
      * ```
      */
     update(groupID, body, options) {
-        return this._client.post(utils_path_path `/organization/groups/${groupID}`, groups_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/groups/${groupID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127126,7 +127169,7 @@ class Groups extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/groups', (NextCursorPage), groups_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/groups', (NextCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127143,7 +127186,7 @@ class Groups extends resource_APIResource {
      * ```
      */
     delete(groupID, options) {
-        return this._client.delete(utils_path_path `/organization/groups/${groupID}`, groups_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/groups/${groupID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127158,9 +127201,6 @@ Groups.Roles = roles_Roles;
 
 
 
-function alert_rules_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class AlertRules extends resource_APIResource {
     /**
      * Create an organization-owned health alert rule.
@@ -127179,7 +127219,7 @@ class AlertRules extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/health/alert_rules', alert_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/health/alert_rules', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127197,7 +127237,7 @@ class AlertRules extends resource_APIResource {
      * ```
      */
     retrieve(alertRuleID, options) {
-        return this._client.get(utils_path_path `/organization/health/alert_rules/${alertRuleID}`, alert_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/health/alert_rules/${alertRuleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127216,7 +127256,7 @@ class AlertRules extends resource_APIResource {
      * ```
      */
     update(alertRuleID, body, options) {
-        return this._client.post(utils_path_path `/organization/health/alert_rules/${alertRuleID}`, alert_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/health/alert_rules/${alertRuleID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127229,7 +127269,7 @@ class AlertRules extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/health/alert_rules', (pagination_TokenPage), alert_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/health/alert_rules', (pagination_TokenPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127248,7 +127288,7 @@ class AlertRules extends resource_APIResource {
      * ```
      */
     delete(alertRuleID, query, options) {
-        return this._client.delete(utils_path_path `/organization/health/alert_rules/${alertRuleID}`, alert_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/health/alert_rules/${alertRuleID}`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127260,9 +127300,6 @@ class AlertRules extends resource_APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function alerts_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Alerts extends resource_APIResource {
     /**
      * Retrieve an immutable trigger or recovery snapshot, retained for 30 days.
@@ -127276,7 +127313,7 @@ class Alerts extends resource_APIResource {
      * ```
      */
     retrieve(alertID, options) {
-        return this._client.get(utils_path_path `/organization/health/alerts/${alertID}`, alerts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/health/alerts/${alertID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127306,9 +127343,6 @@ Health.AlertRules = AlertRules;
 
 
 
-function api_keys_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class projects_api_keys_APIKeys extends resource_APIResource {
     /**
      * Retrieves an API key's current retained metadata in the project.
@@ -127330,7 +127364,7 @@ class projects_api_keys_APIKeys extends resource_APIResource {
      */
     retrieve(apiKeyID, params, options) {
         const { project_id, ...query } = params;
-        return this._client.get(utils_path_path `/organization/projects/${project_id}/api_keys/${apiKeyID}`, api_keys_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${project_id}/api_keys/${apiKeyID}`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127371,7 +127405,7 @@ class projects_api_keys_APIKeys extends resource_APIResource {
      */
     update(apiKeyID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(utils_path_path `/organization/projects/${project_id}/api_keys/${apiKeyID}`, api_keys_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${project_id}/api_keys/${apiKeyID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127384,7 +127418,7 @@ class projects_api_keys_APIKeys extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/api_keys`, (ConversationCursorPage), api_keys_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/api_keys`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127409,7 +127443,7 @@ class projects_api_keys_APIKeys extends resource_APIResource {
      */
     delete(apiKeyID, params, options) {
         const { project_id } = params;
-        return this._client.delete(utils_path_path `/organization/projects/${project_id}/api_keys/${apiKeyID}`, api_keys_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/projects/${project_id}/api_keys/${apiKeyID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127422,9 +127456,6 @@ class projects_api_keys_APIKeys extends resource_APIResource {
 
 
 
-function projects_certificates_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class projects_certificates_Certificates extends resource_APIResource {
     list(projectID, query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
@@ -127433,7 +127464,7 @@ class projects_certificates_Certificates extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/certificates`, (ConversationCursorPage), projects_certificates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/certificates`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127456,7 +127487,7 @@ class projects_certificates_Certificates extends resource_APIResource {
      * ```
      */
     activate(projectID, body, options) {
-        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/certificates/activate`, (pagination_Page), projects_certificates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/certificates/activate`, (pagination_Page), Promise.resolve(options).then((options) => ({
             body,
             method: 'post',
             ...options,
@@ -127479,7 +127510,7 @@ class projects_certificates_Certificates extends resource_APIResource {
      * ```
      */
     deactivate(projectID, body, options) {
-        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/certificates/deactivate`, (pagination_Page), projects_certificates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/certificates/deactivate`, (pagination_Page), Promise.resolve(options).then((options) => ({
             body,
             method: 'post',
             ...options,
@@ -127492,9 +127523,6 @@ class projects_certificates_Certificates extends resource_APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function projects_data_retention_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class data_retention_DataRetention extends resource_APIResource {
     /**
      * Retrieves project data retention controls.
@@ -127508,7 +127536,7 @@ class data_retention_DataRetention extends resource_APIResource {
      * ```
      */
     retrieve(projectID, options) {
-        return this._client.get(utils_path_path `/organization/projects/${projectID}/data_retention`, projects_data_retention_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${projectID}/data_retention`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127526,7 +127554,7 @@ class data_retention_DataRetention extends resource_APIResource {
      * ```
      */
     update(projectID, body, options) {
-        return this._client.post(utils_path_path `/organization/projects/${projectID}/data_retention`, projects_data_retention_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/data_retention`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127538,9 +127566,6 @@ class data_retention_DataRetention extends resource_APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function hosted_tool_permissions_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class HostedToolPermissions extends resource_APIResource {
     /**
      * Returns hosted tool permissions for a project.
@@ -127554,7 +127579,7 @@ class HostedToolPermissions extends resource_APIResource {
      * ```
      */
     retrieve(projectID, options) {
-        return this._client.get(utils_path_path `/organization/projects/${projectID}/hosted_tool_permissions`, hosted_tool_permissions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${projectID}/hosted_tool_permissions`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127571,7 +127596,7 @@ class HostedToolPermissions extends resource_APIResource {
      * ```
      */
     update(projectID, body, options) {
-        return this._client.post(utils_path_path `/organization/projects/${projectID}/hosted_tool_permissions`, hosted_tool_permissions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/hosted_tool_permissions`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127583,9 +127608,6 @@ class HostedToolPermissions extends resource_APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function model_permissions_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class ModelPermissions extends resource_APIResource {
     /**
      * Returns model permissions for a project.
@@ -127599,7 +127621,7 @@ class ModelPermissions extends resource_APIResource {
      * ```
      */
     retrieve(projectID, options) {
-        return this._client.get(utils_path_path `/organization/projects/${projectID}/model_permissions`, model_permissions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${projectID}/model_permissions`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127617,7 +127639,7 @@ class ModelPermissions extends resource_APIResource {
      * ```
      */
     update(projectID, body, options) {
-        return this._client.post(utils_path_path `/organization/projects/${projectID}/model_permissions`, model_permissions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/model_permissions`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127635,7 +127657,7 @@ class ModelPermissions extends resource_APIResource {
      * ```
      */
     delete(projectID, options) {
-        return this._client.delete(utils_path_path `/organization/projects/${projectID}/model_permissions`, model_permissions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/projects/${projectID}/model_permissions`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127648,9 +127670,6 @@ class ModelPermissions extends resource_APIResource {
 
 
 
-function rate_limits_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class projects_rate_limits_RateLimits extends resource_APIResource {
     listRateLimits(projectID, query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit'], options);
@@ -127659,7 +127678,7 @@ class projects_rate_limits_RateLimits extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/rate_limits`, (ConversationCursorPage), rate_limits_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/rate_limits`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127679,7 +127698,7 @@ class projects_rate_limits_RateLimits extends resource_APIResource {
      */
     updateRateLimit(rateLimitID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(utils_path_path `/organization/projects/${project_id}/rate_limits/${rateLimitID}`, rate_limits_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${project_id}/rate_limits/${rateLimitID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127693,9 +127712,6 @@ class projects_rate_limits_RateLimits extends resource_APIResource {
 
 
 
-function projects_roles_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class projects_roles_Roles extends resource_APIResource {
     /**
      * Creates a custom role for a project.
@@ -127710,7 +127726,7 @@ class projects_roles_Roles extends resource_APIResource {
      * ```
      */
     create(projectID, body, options) {
-        return this._client.post(utils_path_path `/projects/${projectID}/roles`, projects_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/projects/${projectID}/roles`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127730,7 +127746,7 @@ class projects_roles_Roles extends resource_APIResource {
      */
     retrieve(roleID, params, options) {
         const { project_id } = params;
-        return this._client.get(utils_path_path `/projects/${project_id}/roles/${roleID}`, projects_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/projects/${project_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127749,7 +127765,7 @@ class projects_roles_Roles extends resource_APIResource {
      */
     update(roleID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(utils_path_path `/projects/${project_id}/roles/${roleID}`, projects_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/projects/${project_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127762,7 +127778,7 @@ class projects_roles_Roles extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/projects/${projectID}/roles`, (NextCursorPage), projects_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/projects/${projectID}/roles`, (NextCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127782,7 +127798,7 @@ class projects_roles_Roles extends resource_APIResource {
      */
     delete(roleID, params, options) {
         const { project_id } = params;
-        return this._client.delete(utils_path_path `/projects/${project_id}/roles/${roleID}`, projects_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/projects/${project_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127793,9 +127809,6 @@ class projects_roles_Roles extends resource_APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function projects_service_tier_settings_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class service_tier_settings_ServiceTierSettings extends resource_APIResource {
     /**
      * Retrieve the configured default and enabled service tiers for a project.
@@ -127809,7 +127822,7 @@ class service_tier_settings_ServiceTierSettings extends resource_APIResource {
      * ```
      */
     retrieve(projectID, options) {
-        return this._client.get(utils_path_path `/organization/projects/${projectID}/service_tier_settings`, projects_service_tier_settings_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${projectID}/service_tier_settings`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127828,7 +127841,7 @@ class service_tier_settings_ServiceTierSettings extends resource_APIResource {
      * ```
      */
     update(projectID, body, options) {
-        return this._client.post(utils_path_path `/organization/projects/${projectID}/service_tier_settings`, projects_service_tier_settings_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/service_tier_settings`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127842,9 +127855,6 @@ class service_tier_settings_ServiceTierSettings extends resource_APIResource {
 
 
 
-function projects_spend_alerts_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class spend_alerts_SpendAlerts extends resource_APIResource {
     /**
      * Creates a project spend alert.
@@ -127867,7 +127877,7 @@ class spend_alerts_SpendAlerts extends resource_APIResource {
      * ```
      */
     create(projectID, body, options) {
-        return this._client.post(utils_path_path `/organization/projects/${projectID}/spend_alerts`, projects_spend_alerts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/spend_alerts`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127887,7 +127897,7 @@ class spend_alerts_SpendAlerts extends resource_APIResource {
      */
     retrieve(alertID, params, options) {
         const { project_id } = params;
-        return this._client.get(utils_path_path `/organization/projects/${project_id}/spend_alerts/${alertID}`, projects_spend_alerts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${project_id}/spend_alerts/${alertID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127915,7 +127925,7 @@ class spend_alerts_SpendAlerts extends resource_APIResource {
      */
     update(alertID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(utils_path_path `/organization/projects/${project_id}/spend_alerts/${alertID}`, projects_spend_alerts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${project_id}/spend_alerts/${alertID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127928,7 +127938,7 @@ class spend_alerts_SpendAlerts extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/spend_alerts`, (ConversationCursorPage), projects_spend_alerts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/spend_alerts`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -127948,7 +127958,7 @@ class spend_alerts_SpendAlerts extends resource_APIResource {
      */
     delete(alertID, params, options) {
         const { project_id } = params;
-        return this._client.delete(utils_path_path `/organization/projects/${project_id}/spend_alerts/${alertID}`, projects_spend_alerts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/projects/${project_id}/spend_alerts/${alertID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127959,9 +127969,6 @@ class spend_alerts_SpendAlerts extends resource_APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function projects_spend_limit_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class spend_limit_SpendLimit extends resource_APIResource {
     /**
      * Get a project's hard spend limit.
@@ -127975,7 +127982,7 @@ class spend_limit_SpendLimit extends resource_APIResource {
      * ```
      */
     retrieve(projectID, options) {
-        return this._client.get(utils_path_path `/organization/projects/${projectID}/spend_limit`, projects_spend_limit_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${projectID}/spend_limit`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -127997,7 +128004,7 @@ class spend_limit_SpendLimit extends resource_APIResource {
      * ```
      */
     update(projectID, body, options) {
-        return this._client.post(utils_path_path `/organization/projects/${projectID}/spend_limit`, projects_spend_limit_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/spend_limit`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128015,7 +128022,7 @@ class spend_limit_SpendLimit extends resource_APIResource {
      * ```
      */
     delete(projectID, options) {
-        return this._client.delete(utils_path_path `/organization/projects/${projectID}/spend_limit`, projects_spend_limit_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/projects/${projectID}/spend_limit`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128026,12 +128033,12 @@ class spend_limit_SpendLimit extends resource_APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function projects_text_watermarking_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class text_watermarking_TextWatermarking extends resource_APIResource {
     /**
-     * Get a project's effective text watermarking model selection. Available only to
+     * Get a project's effective text watermarking model selection. If the project
+     * cannot see all selected fine-tuned models, the read fails with HTTP 409 and
+     * `error.code` set to `text_watermarking_selection_incomplete`. Restore access to
+     * read the full list. The saved selection stays intact. Available only to
      * organizations enabled for text watermarking. Otherwise, returns HTTP 403 with
      * code text_watermarking_unavailable, even with a valid Admin API key.
      *
@@ -128044,16 +128051,27 @@ class text_watermarking_TextWatermarking extends resource_APIResource {
      * ```
      */
     retrieve(projectID, options) {
-        return this._client.get(utils_path_path `/organization/projects/${projectID}/text_watermarking`, projects_text_watermarking_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${projectID}/text_watermarking`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
     }
     /**
      * Replace a project's text watermarking selection or restore the organization
-     * default. Available only to organizations enabled for text watermarking.
-     * Otherwise, returns HTTP 403 with code text_watermarking_unavailable, even with a
-     * valid Admin API key.
+     * default. The bare model ID covers every `service_tier` except `ultrafast`,
+     * including `default`, `flex`, `fast`, and `priority`. For `auto`, the resolved
+     * tier determines the selection. To enable both regular and ultrafast requests
+     * where supported, send
+     * `{"enabled_model_ids": ["gpt-6.2-sol", "gpt-6.2-sol (ultrafast)"]}`. Use the
+     * suffix only in watermarking settings. Keep the bare model ID in generation
+     * requests. An empty object reads the current settings without changing them. If
+     * the project cannot see all selected fine-tuned models, the read fails with HTTP
+     * 409 and `error.code` set to `text_watermarking_selection_incomplete`. Restore
+     * access to read the full list. The saved selection stays intact. A concurrent
+     * write can also return HTTP 409 with a null error code. In that case, read the
+     * latest settings and retry. Available only to organizations enabled for text
+     * watermarking. Otherwise, returns HTTP 403 with code
+     * text_watermarking_unavailable, even with a valid Admin API key.
      *
      * @example
      * ```ts
@@ -128068,7 +128086,7 @@ class text_watermarking_TextWatermarking extends resource_APIResource {
      * ```
      */
     update(projectID, body, options) {
-        return this._client.post(utils_path_path `/organization/projects/${projectID}/text_watermarking`, projects_text_watermarking_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/text_watermarking`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128081,9 +128099,6 @@ class text_watermarking_TextWatermarking extends resource_APIResource {
 
 
 
-function projects_groups_roles_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class groups_roles_Roles extends resource_APIResource {
     /**
      * Assigns a project role to a group within a project.
@@ -128099,7 +128114,7 @@ class groups_roles_Roles extends resource_APIResource {
      */
     create(groupID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(utils_path_path `/projects/${project_id}/groups/${groupID}/roles`, projects_groups_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/projects/${project_id}/groups/${groupID}/roles`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128119,7 +128134,7 @@ class groups_roles_Roles extends resource_APIResource {
      */
     retrieve(roleID, params, options) {
         const { project_id, group_id } = params;
-        return this._client.get(utils_path_path `/projects/${project_id}/groups/${group_id}/roles/${roleID}`, projects_groups_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/projects/${project_id}/groups/${group_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128140,7 +128155,7 @@ class groups_roles_Roles extends resource_APIResource {
      */
     list(groupID, params, options) {
         const { project_id, ...query } = params;
-        return this._client.getAPIList(utils_path_path `/projects/${project_id}/groups/${groupID}/roles`, (NextCursorPage), projects_groups_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/projects/${project_id}/groups/${groupID}/roles`, (NextCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128160,7 +128175,7 @@ class groups_roles_Roles extends resource_APIResource {
      */
     delete(roleID, params, options) {
         const { project_id, group_id } = params;
-        return this._client.delete(utils_path_path `/projects/${project_id}/groups/${group_id}/roles/${roleID}`, projects_groups_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/projects/${project_id}/groups/${group_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128175,9 +128190,6 @@ class groups_roles_Roles extends resource_APIResource {
 
 
 
-function groups_groups_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class groups_Groups extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -128196,7 +128208,7 @@ class groups_Groups extends resource_APIResource {
      * ```
      */
     create(projectID, body, options) {
-        return this._client.post(utils_path_path `/organization/projects/${projectID}/groups`, groups_groups_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/groups`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128216,7 +128228,7 @@ class groups_Groups extends resource_APIResource {
      */
     retrieve(groupID, params, options) {
         const { project_id, ...query } = params;
-        return this._client.get(utils_path_path `/organization/projects/${project_id}/groups/${groupID}`, groups_groups_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${project_id}/groups/${groupID}`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128229,7 +128241,7 @@ class groups_Groups extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/groups`, (NextCursorPage), groups_groups_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/groups`, (NextCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128249,7 +128261,7 @@ class groups_Groups extends resource_APIResource {
      */
     delete(groupID, params, options) {
         const { project_id } = params;
-        return this._client.delete(utils_path_path `/organization/projects/${project_id}/groups/${groupID}`, groups_groups_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/projects/${project_id}/groups/${groupID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128263,9 +128275,6 @@ groups_Groups.Roles = groups_roles_Roles;
 
 
 
-function health_alert_rules_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class alert_rules_AlertRules extends resource_APIResource {
     /**
      * Create a project-owned health alert rule. Project filters are bound to the URL
@@ -128288,7 +128297,7 @@ class alert_rules_AlertRules extends resource_APIResource {
      * ```
      */
     create(projectID, body, options) {
-        return this._client.post(utils_path_path `/organization/projects/${projectID}/health/alert_rules`, health_alert_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/health/alert_rules`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128308,7 +128317,7 @@ class alert_rules_AlertRules extends resource_APIResource {
      */
     retrieve(alertRuleID, params, options) {
         const { project_id } = params;
-        return this._client.get(utils_path_path `/organization/projects/${project_id}/health/alert_rules/${alertRuleID}`, health_alert_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${project_id}/health/alert_rules/${alertRuleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128328,7 +128337,7 @@ class alert_rules_AlertRules extends resource_APIResource {
      */
     update(alertRuleID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(utils_path_path `/organization/projects/${project_id}/health/alert_rules/${alertRuleID}`, health_alert_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${project_id}/health/alert_rules/${alertRuleID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128341,7 +128350,7 @@ class alert_rules_AlertRules extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/health/alert_rules`, (pagination_TokenPage), health_alert_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/health/alert_rules`, (pagination_TokenPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128361,7 +128370,7 @@ class alert_rules_AlertRules extends resource_APIResource {
      */
     delete(alertRuleID, params, options) {
         const { project_id, expected_version } = params;
-        return this._client.delete(utils_path_path `/organization/projects/${project_id}/health/alert_rules/${alertRuleID}`, health_alert_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/projects/${project_id}/health/alert_rules/${alertRuleID}`, Promise.resolve(options).then((options) => ({
             query: { expected_version },
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128373,9 +128382,6 @@ class alert_rules_AlertRules extends resource_APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function health_alerts_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class alerts_Alerts extends resource_APIResource {
     /**
      * Retrieve a retained notification owned by this project using an organization
@@ -128392,7 +128398,7 @@ class alerts_Alerts extends resource_APIResource {
      */
     retrieve(alertID, params, options) {
         const { project_id } = params;
-        return this._client.get(utils_path_path `/organization/projects/${project_id}/health/alerts/${alertID}`, health_alerts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${project_id}/health/alerts/${alertID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128420,9 +128426,6 @@ health_Health.AlertRules = alert_rules_AlertRules;
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function service_accounts_api_keys_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class service_accounts_api_keys_APIKeys extends resource_APIResource {
     /**
      * Creates an API key for a service account in the project.
@@ -128438,7 +128441,7 @@ class service_accounts_api_keys_APIKeys extends resource_APIResource {
      */
     create(serviceAccountID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(utils_path_path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}/api_keys`, service_accounts_api_keys_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}/api_keys`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128454,9 +128457,6 @@ class service_accounts_api_keys_APIKeys extends resource_APIResource {
 
 
 
-function service_accounts_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class projects_service_accounts_service_accounts_ServiceAccounts extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -128476,7 +128476,7 @@ class projects_service_accounts_service_accounts_ServiceAccounts extends resourc
      * ```
      */
     create(projectID, body, options) {
-        return this._client.post(utils_path_path `/organization/projects/${projectID}/service_accounts`, service_accounts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/service_accounts`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128496,7 +128496,7 @@ class projects_service_accounts_service_accounts_ServiceAccounts extends resourc
      */
     retrieve(serviceAccountID, params, options) {
         const { project_id } = params;
-        return this._client.get(utils_path_path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}`, service_accounts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128515,7 +128515,7 @@ class projects_service_accounts_service_accounts_ServiceAccounts extends resourc
      */
     update(serviceAccountID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(utils_path_path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}`, service_accounts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128528,7 +128528,7 @@ class projects_service_accounts_service_accounts_ServiceAccounts extends resourc
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/service_accounts`, (ConversationCursorPage), service_accounts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/service_accounts`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128551,7 +128551,7 @@ class projects_service_accounts_service_accounts_ServiceAccounts extends resourc
      */
     delete(serviceAccountID, params, options) {
         const { project_id } = params;
-        return this._client.delete(utils_path_path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}`, service_accounts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128564,9 +128564,6 @@ projects_service_accounts_service_accounts_ServiceAccounts.APIKeys = service_acc
 
 
 
-function users_roles_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class users_roles_Roles extends resource_APIResource {
     /**
      * Assigns a project role to a user within a project.
@@ -128582,7 +128579,7 @@ class users_roles_Roles extends resource_APIResource {
      */
     create(userID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(utils_path_path `/projects/${project_id}/users/${userID}/roles`, users_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/projects/${project_id}/users/${userID}/roles`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128602,7 +128599,7 @@ class users_roles_Roles extends resource_APIResource {
      */
     retrieve(roleID, params, options) {
         const { project_id, user_id } = params;
-        return this._client.get(utils_path_path `/projects/${project_id}/users/${user_id}/roles/${roleID}`, users_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/projects/${project_id}/users/${user_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128623,7 +128620,7 @@ class users_roles_Roles extends resource_APIResource {
      */
     list(userID, params, options) {
         const { project_id, ...query } = params;
-        return this._client.getAPIList(utils_path_path `/projects/${project_id}/users/${userID}/roles`, (NextCursorPage), users_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/projects/${project_id}/users/${userID}/roles`, (NextCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128643,7 +128640,7 @@ class users_roles_Roles extends resource_APIResource {
      */
     delete(roleID, params, options) {
         const { project_id, user_id } = params;
-        return this._client.delete(utils_path_path `/projects/${project_id}/users/${user_id}/roles/${roleID}`, users_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/projects/${project_id}/users/${user_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128658,9 +128655,6 @@ class users_roles_Roles extends resource_APIResource {
 
 
 
-function users_users_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class users_users_Users extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -128680,7 +128674,7 @@ class users_users_Users extends resource_APIResource {
      * ```
      */
     create(projectID, body, options) {
-        return this._client.post(utils_path_path `/organization/projects/${projectID}/users`, users_users_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/users`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128700,7 +128694,7 @@ class users_users_Users extends resource_APIResource {
      */
     retrieve(userID, params, options) {
         const { project_id } = params;
-        return this._client.get(utils_path_path `/organization/projects/${project_id}/users/${userID}`, users_users_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${project_id}/users/${userID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128719,7 +128713,7 @@ class users_users_Users extends resource_APIResource {
      */
     update(userID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(utils_path_path `/organization/projects/${project_id}/users/${userID}`, users_users_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${project_id}/users/${userID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128732,7 +128726,7 @@ class users_users_Users extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/users`, (ConversationCursorPage), users_users_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/organization/projects/${projectID}/users`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128755,7 +128749,7 @@ class users_users_Users extends resource_APIResource {
      */
     delete(userID, params, options) {
         const { project_id } = params;
-        return this._client.delete(utils_path_path `/organization/projects/${project_id}/users/${userID}`, users_users_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/projects/${project_id}/users/${userID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128799,9 +128793,6 @@ users_users_Users.Roles = users_roles_Roles;
 
 
 
-function projects_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class projects_Projects extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -128834,7 +128825,7 @@ class projects_Projects extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/projects', projects_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/projects', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128852,7 +128843,7 @@ class projects_Projects extends resource_APIResource {
      * ```
      */
     retrieve(projectID, options) {
-        return this._client.get(utils_path_path `/organization/projects/${projectID}`, projects_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/projects/${projectID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128869,7 +128860,7 @@ class projects_Projects extends resource_APIResource {
      * ```
      */
     update(projectID, body, options) {
-        return this._client.post(utils_path_path `/organization/projects/${projectID}`, projects_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${projectID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128882,7 +128873,7 @@ class projects_Projects extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/projects', (ConversationCursorPage), projects_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/projects', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128901,7 +128892,7 @@ class projects_Projects extends resource_APIResource {
      * ```
      */
     archive(projectID, options) {
-        return this._client.post(utils_path_path `/organization/projects/${projectID}/archive`, projects_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/projects/${projectID}/archive`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128929,9 +128920,6 @@ projects_Projects.TextWatermarking = text_watermarking_TextWatermarking;
 
 
 
-function organization_users_roles_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class organization_users_roles_Roles extends resource_APIResource {
     /**
      * Assigns an organization role to a user within the organization.
@@ -128946,7 +128934,7 @@ class organization_users_roles_Roles extends resource_APIResource {
      * ```
      */
     create(userID, body, options) {
-        return this._client.post(utils_path_path `/organization/users/${userID}/roles`, organization_users_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/users/${userID}/roles`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128966,7 +128954,7 @@ class organization_users_roles_Roles extends resource_APIResource {
      */
     retrieve(roleID, params, options) {
         const { user_id } = params;
-        return this._client.get(utils_path_path `/organization/users/${user_id}/roles/${roleID}`, organization_users_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/users/${user_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -128978,7 +128966,7 @@ class organization_users_roles_Roles extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/organization/users/${userID}/roles`, (NextCursorPage), organization_users_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/organization/users/${userID}/roles`, (NextCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -128998,7 +128986,7 @@ class organization_users_roles_Roles extends resource_APIResource {
      */
     delete(roleID, params, options) {
         const { user_id } = params;
-        return this._client.delete(utils_path_path `/organization/users/${user_id}/roles/${roleID}`, organization_users_roles_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/users/${user_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -129013,9 +129001,6 @@ class organization_users_roles_Roles extends resource_APIResource {
 
 
 
-function organization_users_users_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class organization_users_users_Users extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -129031,7 +129016,7 @@ class organization_users_users_Users extends resource_APIResource {
      * ```
      */
     retrieve(userID, options) {
-        return this._client.get(utils_path_path `/organization/users/${userID}`, organization_users_users_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/users/${userID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -129046,7 +129031,7 @@ class organization_users_users_Users extends resource_APIResource {
      * ```
      */
     update(userID, body, options) {
-        return this._client.post(utils_path_path `/organization/users/${userID}`, organization_users_users_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/users/${userID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -129059,7 +129044,7 @@ class organization_users_users_Users extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/users', (ConversationCursorPage), organization_users_users_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/users', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -129076,7 +129061,7 @@ class organization_users_users_Users extends resource_APIResource {
      * ```
      */
     delete(userID, options) {
-        return this._client.delete(utils_path_path `/organization/users/${userID}`, organization_users_users_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/users/${userID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -129084,15 +129069,182 @@ class organization_users_users_Users extends resource_APIResource {
 }
 organization_users_users_Users.Roles = organization_users_roles_Roles;
 //# sourceMappingURL=users.mjs.map
+;// ./node_modules/openai/resources/admin/organization/webhooks/event-types.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+class EventTypes extends resource_APIResource {
+    /**
+     * Returns webhook event types visible to the authenticated organization.
+     *
+     * @example
+     * ```ts
+     * const organizationWebhookEventTypeList =
+     *   await client.admin.organization.webhooks.eventTypes.list();
+     * ```
+     */
+    list(options) {
+        return this._client.get('/organization/webhook_event_types', Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+}
+//# sourceMappingURL=event-types.mjs.map
+;// ./node_modules/openai/resources/admin/organization/webhooks/webhooks.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+
+
+
+
+
+class webhooks_webhooks_Webhooks extends resource_APIResource {
+    constructor() {
+        super(...arguments);
+        this.eventTypes = new EventTypes(this._client);
+    }
+    /**
+     * Creates a webhook endpoint and returns its signing secret once. If a retry
+     * reports that the URL already exists after a lost response, list the endpoints
+     * and rotate the matching endpoint's secret.
+     *
+     * @example
+     * ```ts
+     * const organizationWebhookEndpointWithSecret =
+     *   await client.admin.organization.webhooks.create({
+     *     event_types: ['safety.warning_issued'],
+     *     name: 'Safety warnings',
+     *     url: 'https://example.com/openai/webhooks',
+     *   });
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/organization/webhook_endpoints', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            maxRetries: options?.maxRetries ?? 0,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Retrieves a webhook endpoint for the authenticated organization.
+     *
+     * @example
+     * ```ts
+     * const organizationWebhookEndpoint =
+     *   await client.admin.organization.webhooks.retrieve(
+     *     'whe_123',
+     *   );
+     * ```
+     */
+    retrieve(webhookEndpointID, options) {
+        return this._client.get(utils_path_path `/organization/webhook_endpoints/${webhookEndpointID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Updates a webhook endpoint for the authenticated organization.
+     *
+     * @example
+     * ```ts
+     * const organizationWebhookEndpoint =
+     *   await client.admin.organization.webhooks.update(
+     *     'whe_123',
+     *     {
+     *       event_types: ['safety.warning_issued'],
+     *       name: 'Operations warnings',
+     *       url: 'https://example.com/openai/webhooks',
+     *     },
+     *   );
+     * ```
+     */
+    update(webhookEndpointID, body = {}, options) {
+        return this._client.post(utils_path_path `/organization/webhook_endpoints/${webhookEndpointID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    list(query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList('/organization/webhook_endpoints', (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Deletes a webhook endpoint for the authenticated organization.
+     *
+     * @example
+     * ```ts
+     * const organizationWebhookDeletion =
+     *   await client.admin.organization.webhooks.delete(
+     *     'whe_123',
+     *   );
+     * ```
+     */
+    delete(webhookEndpointID, options) {
+        return this._client.delete(utils_path_path `/organization/webhook_endpoints/${webhookEndpointID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Rotates the signing secret for a webhook endpoint in the authenticated
+     * organization.
+     *
+     * @example
+     * ```ts
+     * const organizationWebhookEndpointWithSecret =
+     *   await client.admin.organization.webhooks.rotateSecret(
+     *     'whe_123',
+     *     { keep_old_secret_active_for_24_hours: true },
+     *   );
+     * ```
+     */
+    rotateSecret(webhookEndpointID, body = {}, options) {
+        return this._client.post(utils_path_path `/organization/webhook_endpoints/${webhookEndpointID}/rotate_secret`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            maxRetries: options?.maxRetries ?? 0,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Sends a sample event to a webhook endpoint for the authenticated organization.
+     *
+     * @example
+     * ```ts
+     * const organizationWebhookTestResult =
+     *   await client.admin.organization.webhooks.test('whe_123', {
+     *     event_type: 'safety.warning_issued',
+     *   });
+     * ```
+     */
+    test(webhookEndpointID, body, options) {
+        return this._client.post(utils_path_path `/organization/webhook_endpoints/${webhookEndpointID}/test`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            maxRetries: options?.maxRetries ?? 0,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+}
+webhooks_webhooks_Webhooks.EventTypes = EventTypes;
+//# sourceMappingURL=webhooks.mjs.map
 ;// ./node_modules/openai/resources/admin/organization/workload-identity-providers/federation-rules.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
 
 
-function federation_rules_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class FederationRules extends resource_APIResource {
     /**
      * Bind verified token attributes to an existing project service account.
@@ -129111,7 +129263,7 @@ class FederationRules extends resource_APIResource {
      * ```
      */
     create(workloadIdentityProviderID, body, options) {
-        return this._client.post(utils_path_path `/organization/workload_identity_providers/${workloadIdentityProviderID}/federation_rules`, federation_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/workload_identity_providers/${workloadIdentityProviderID}/federation_rules`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -129131,7 +129283,7 @@ class FederationRules extends resource_APIResource {
      */
     retrieve(workloadIdentityFederationRuleID, params, options) {
         const { workload_identity_provider_id } = params;
-        return this._client.get(utils_path_path `/organization/workload_identity_providers/${workload_identity_provider_id}/federation_rules/${workloadIdentityFederationRuleID}`, federation_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/workload_identity_providers/${workload_identity_provider_id}/federation_rules/${workloadIdentityFederationRuleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -129150,7 +129302,7 @@ class FederationRules extends resource_APIResource {
      */
     update(workloadIdentityFederationRuleID, params, options) {
         const { workload_identity_provider_id, ...body } = params;
-        return this._client.post(utils_path_path `/organization/workload_identity_providers/${workload_identity_provider_id}/federation_rules/${workloadIdentityFederationRuleID}`, federation_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/workload_identity_providers/${workload_identity_provider_id}/federation_rules/${workloadIdentityFederationRuleID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -129163,7 +129315,7 @@ class FederationRules extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/organization/workload_identity_providers/${workloadIdentityProviderID}/federation_rules`, (CursorPage), federation_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/organization/workload_identity_providers/${workloadIdentityProviderID}/federation_rules`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -129183,7 +129335,7 @@ class FederationRules extends resource_APIResource {
      */
     delete(workloadIdentityFederationRuleID, params, options) {
         const { workload_identity_provider_id } = params;
-        return this._client.delete(utils_path_path `/organization/workload_identity_providers/${workload_identity_provider_id}/federation_rules/${workloadIdentityFederationRuleID}`, federation_rules_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/workload_identity_providers/${workload_identity_provider_id}/federation_rules/${workloadIdentityFederationRuleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -129198,9 +129350,6 @@ class FederationRules extends resource_APIResource {
 
 
 
-function workload_identity_providers_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class WorkloadIdentityProviders extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -129223,7 +129372,7 @@ class WorkloadIdentityProviders extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/workload_identity_providers', workload_identity_providers_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization/workload_identity_providers', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -129241,7 +129390,7 @@ class WorkloadIdentityProviders extends resource_APIResource {
      * ```
      */
     retrieve(workloadIdentityProviderID, options) {
-        return this._client.get(utils_path_path `/organization/workload_identity_providers/${workloadIdentityProviderID}`, workload_identity_providers_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/organization/workload_identity_providers/${workloadIdentityProviderID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -129258,7 +129407,7 @@ class WorkloadIdentityProviders extends resource_APIResource {
      * ```
      */
     update(workloadIdentityProviderID, body = {}, options) {
-        return this._client.post(utils_path_path `/organization/workload_identity_providers/${workloadIdentityProviderID}`, workload_identity_providers_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/organization/workload_identity_providers/${workloadIdentityProviderID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -129271,7 +129420,7 @@ class WorkloadIdentityProviders extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/workload_identity_providers', (CursorPage), workload_identity_providers_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/organization/workload_identity_providers', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -129289,7 +129438,7 @@ class WorkloadIdentityProviders extends resource_APIResource {
      * ```
      */
     delete(workloadIdentityProviderID, options) {
-        return this._client.delete(utils_path_path `/organization/workload_identity_providers/${workloadIdentityProviderID}`, workload_identity_providers_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/organization/workload_identity_providers/${workloadIdentityProviderID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -129338,9 +129487,8 @@ WorkloadIdentityProviders.FederationRules = FederationRules;
 
 
 
-function organization_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
+
+
 class organization_organization_Organization extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -129363,6 +129511,7 @@ class organization_organization_Organization extends resource_APIResource {
         this.serviceTierSettings = new ServiceTierSettings(this._client);
         this.apiKeySettings = new APIKeySettings(this._client);
         this.textWatermarking = new TextWatermarking(this._client);
+        this.webhooks = new webhooks_webhooks_Webhooks(this._client);
     }
     /**
      * Retrieve the organization bound to the Admin API key. Requires
@@ -129375,7 +129524,7 @@ class organization_organization_Organization extends resource_APIResource {
      * ```
      */
     retrieve(options) {
-        return this._client.get('/organization', organization_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get('/organization', Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -129390,7 +129539,7 @@ class organization_organization_Organization extends resource_APIResource {
      * ```
      */
     update(body, options) {
-        return this._client.post('/organization', organization_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/organization', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -129416,6 +129565,7 @@ organization_organization_Organization.Health = Health;
 organization_organization_Organization.ServiceTierSettings = ServiceTierSettings;
 organization_organization_Organization.APIKeySettings = APIKeySettings;
 organization_organization_Organization.TextWatermarking = TextWatermarking;
+organization_organization_Organization.Webhooks = webhooks_webhooks_Webhooks;
 //# sourceMappingURL=organization.mjs.map
 ;// ./node_modules/openai/resources/admin/admin.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
@@ -129434,9 +129584,6 @@ Admin.Organization = organization_organization_Organization;
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function speech_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Turn audio into text or text into audio.
  */
@@ -129458,7 +129605,7 @@ class Speech extends resource_APIResource {
      * ```ts
      * const speech = await client.audio.speech.create({
      *   input: 'input',
-     *   model: 'tts-1',
+     *   model: 'gpt-4o-mini-tts',
      *   voice: 'ash',
      * });
      *
@@ -129467,7 +129614,7 @@ class Speech extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/audio/speech', speech_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/audio/speech', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ Accept: 'application/octet-stream' }, options?.headers]),
@@ -129481,9 +129628,6 @@ class Speech extends resource_APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function transcriptions_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 function transcriptions_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
@@ -129492,7 +129636,7 @@ function transcriptions_withBodyFinalization(options, finalization) {
  */
 class Transcriptions extends resource_APIResource {
     create(body, options) {
-        return this._client.post('/audio/transcriptions', transcriptions_resolveResourceRequestOptions(options, (options) => uploads_multipartFormRequestOptions(transcriptions_withBodyFinalization(((request) => ({ ...request, __metadata: { model: body.model } }))({
+        return this._client.post('/audio/transcriptions', Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions(transcriptions_withBodyFinalization(((request) => ({ ...request, __metadata: { model: body.model } }))({
             body,
             ...options,
             stream: body.stream ?? false,
@@ -129505,15 +129649,12 @@ class Transcriptions extends resource_APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function translations_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Turn audio into text or text into audio.
  */
 class Translations extends resource_APIResource {
     create(body, options) {
-        return this._client.post('/audio/translations', translations_resolveResourceRequestOptions(options, (options) => uploads_multipartFormRequestOptions(((request) => ({ ...request, __metadata: { model: body.model } }))({
+        return this._client.post('/audio/translations', Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions(((request) => ({ ...request, __metadata: { model: body.model } }))({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -129528,9 +129669,6 @@ class Translations extends resource_APIResource {
 
 
 
-function voice_consents_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Turn audio into text or text into audio.
  */
@@ -129549,7 +129687,7 @@ class VoiceConsents extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/audio/voice_consents', voice_consents_resolveResourceRequestOptions(options, (options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
+        return this._client.post('/audio/voice_consents', Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     /**
      * Retrieves a voice consent recording.
@@ -129561,7 +129699,10 @@ class VoiceConsents extends resource_APIResource {
      * ```
      */
     retrieve(consentID, options) {
-        return this._client.get(utils_path_path `/audio/voice_consents/${consentID}`, voice_consents_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/audio/voice_consents/${consentID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Updates a voice consent recording (metadata only).
@@ -129576,7 +129717,7 @@ class VoiceConsents extends resource_APIResource {
      * ```
      */
     update(consentID, body, options) {
-        return this._client.post(utils_path_path `/audio/voice_consents/${consentID}`, voice_consents_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/audio/voice_consents/${consentID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -129589,7 +129730,7 @@ class VoiceConsents extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/audio/voice_consents', (CursorPage), voice_consents_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/audio/voice_consents', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -129605,7 +129746,10 @@ class VoiceConsents extends resource_APIResource {
      * ```
      */
     delete(consentID, options) {
-        return this._client.delete(utils_path_path `/audio/voice_consents/${consentID}`, voice_consents_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.delete(utils_path_path `/audio/voice_consents/${consentID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 //# sourceMappingURL=voice-consents.mjs.map
@@ -129614,9 +129758,6 @@ class VoiceConsents extends resource_APIResource {
 
 
 
-function voices_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Turn audio into text or text into audio.
  */
@@ -129644,7 +129785,7 @@ class voices_Voices extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/audio/voices', voices_resolveResourceRequestOptions(options, (options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
+        return this._client.post('/audio/voices', Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     /**
      * Deletes a voice created from a text prompt or an audio sample.
@@ -129664,7 +129805,10 @@ class voices_Voices extends resource_APIResource {
      * ```
      */
     delete(voiceID, options) {
-        return this._client.delete(utils_path_path `/audio/voices/${voiceID}`, voices_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.delete(utils_path_path `/audio/voices/${voiceID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 //# sourceMappingURL=voices.mjs.map
@@ -129703,9 +129847,6 @@ Audio.VoiceConsents = VoiceConsents;
 
 
 
-function batches_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Create large batches of API requests to run asynchronously.
  */
@@ -129714,7 +129855,7 @@ class resources_batches_Batches extends resource_APIResource {
      * Creates and executes a batch from an uploaded file of requests
      */
     create(body, options) {
-        return this._client.post('/batches', batches_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/batches', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -129724,7 +129865,10 @@ class resources_batches_Batches extends resource_APIResource {
      * Retrieves a batch.
      */
     retrieve(batchID, options) {
-        return this._client.get(utils_path_path `/batches/${batchID}`, batches_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/batches/${batchID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     list(query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
@@ -129733,7 +129877,7 @@ class resources_batches_Batches extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/batches', (CursorPage), batches_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/batches', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -129745,7 +129889,10 @@ class resources_batches_Batches extends resource_APIResource {
      * (if any) available in the output file.
      */
     cancel(batchID, options) {
-        return this._client.post(utils_path_path `/batches/${batchID}/cancel`, batches_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.post(utils_path_path `/batches/${batchID}/cancel`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 //# sourceMappingURL=batches.mjs.map
@@ -129756,20 +129903,20 @@ class resources_batches_Batches extends resource_APIResource {
 
 
 
-function assistants_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Build Assistants that can call models and use tools.
  */
 class Assistants extends resource_APIResource {
     /**
-     * Create an assistant with a model and instructions.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Create an assistant with a model and instructions.
      *
      * @deprecated
      */
     create(body, options) {
-        return this._client.post('/assistants', assistants_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/assistants', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -129777,24 +129924,30 @@ class Assistants extends resource_APIResource {
         })));
     }
     /**
-     * Retrieves an assistant.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Retrieves an assistant.
      *
      * @deprecated
      */
     retrieve(assistantID, options) {
-        return this._client.get(utils_path_path `/assistants/${assistantID}`, assistants_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/assistants/${assistantID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
         })));
     }
     /**
-     * Modifies an assistant.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Modifies an assistant.
      *
      * @deprecated
      */
     update(assistantID, body, options) {
-        return this._client.post(utils_path_path `/assistants/${assistantID}`, assistants_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/assistants/${assistantID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -129808,7 +129961,7 @@ class Assistants extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/assistants', (CursorPage), assistants_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/assistants', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -129816,12 +129969,15 @@ class Assistants extends resource_APIResource {
         })));
     }
     /**
-     * Delete an assistant.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Delete an assistant.
      *
      * @deprecated
      */
     delete(assistantID, options) {
-        return this._client.delete(utils_path_path `/assistants/${assistantID}`, assistants_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/assistants/${assistantID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -129836,9 +129992,6 @@ class Assistants extends resource_APIResource {
 
 
 
-function invocations_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Invocations extends resource_APIResource {
     /**
      * Queues a manual delivery without changing the saved schedule.
@@ -129852,7 +130005,7 @@ class Invocations extends resource_APIResource {
      * ```
      */
     create(automationID, options) {
-        return this._client.post(utils_path_path `/agents/automations/${automationID}/invocations`, invocations_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/agents/automations/${automationID}/invocations`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -129872,7 +130025,7 @@ class Invocations extends resource_APIResource {
      */
     retrieve(invocationID, params, options) {
         const { automation_id } = params;
-        return this._client.get(utils_path_path `/agents/automations/${automation_id}/invocations/${invocationID}`, invocations_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/automations/${automation_id}/invocations/${invocationID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -129885,7 +130038,7 @@ class Invocations extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/agents/automations/${automationID}/invocations`, (CursorPage), invocations_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/agents/automations/${automationID}/invocations`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -129903,9 +130056,6 @@ class Invocations extends resource_APIResource {
 
 
 
-function automations_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Automations extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -129936,7 +130086,7 @@ class Automations extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/agents/automations', automations_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/agents/automations', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -129955,7 +130105,7 @@ class Automations extends resource_APIResource {
      * ```
      */
     retrieve(automationID, options) {
-        return this._client.get(utils_path_path `/agents/automations/${automationID}`, automations_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/automations/${automationID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -129973,7 +130123,7 @@ class Automations extends resource_APIResource {
      * ```
      */
     update(automationID, body, options) {
-        return this._client.post(utils_path_path `/agents/automations/${automationID}`, automations_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/agents/automations/${automationID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -129987,7 +130137,7 @@ class Automations extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/agents/automations', (CursorPage), automations_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/agents/automations', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130007,7 +130157,7 @@ class Automations extends resource_APIResource {
      * ```
      */
     delete(automationID, options) {
-        return this._client.delete(utils_path_path `/agents/automations/${automationID}`, automations_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/agents/automations/${automationID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -130025,7 +130175,7 @@ class Automations extends resource_APIResource {
      * ```
      */
     pause(automationID, options) {
-        return this._client.post(utils_path_path `/agents/automations/${automationID}/pause`, automations_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/agents/automations/${automationID}/pause`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -130044,7 +130194,7 @@ class Automations extends resource_APIResource {
      * ```
      */
     resume(automationID, options) {
-        return this._client.post(utils_path_path `/agents/automations/${automationID}/resume`, automations_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/agents/automations/${automationID}/resume`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -130159,9 +130309,6 @@ async function uploadAgentFile(client, resource, environmentID, params, options)
 
 
 
-function files_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class environments_files_Files extends resource_APIResource {
     /**
      * Writes inline bytes or a Files API file, replacing an existing regular file at
@@ -130183,7 +130330,7 @@ class environments_files_Files extends resource_APIResource {
      * ```
      */
     create(environmentID, body, options) {
-        return this._client.post(utils_path_path `/agents/environments/${environmentID}/files`, files_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/agents/environments/${environmentID}/files`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130206,7 +130353,7 @@ class environments_files_Files extends resource_APIResource {
      * ```
      */
     list(environmentID, query = {}, options) {
-        return this._client.getAPIList(utils_path_path `/agents/environments/${environmentID}/files`, (pagination_TokenPage), files_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/agents/environments/${environmentID}/files`, (pagination_TokenPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130230,9 +130377,6 @@ class environments_files_Files extends resource_APIResource {
 
 
 
-function templates_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Templates extends resource_APIResource {
     /**
      * Creates reusable environment configuration without returning confidential setup
@@ -130246,7 +130390,7 @@ class Templates extends resource_APIResource {
      * ```
      */
     create(body = {}, options) {
-        return this._client.post('/agents/environments/templates', templates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/agents/environments/templates', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130267,7 +130411,7 @@ class Templates extends resource_APIResource {
      * ```
      */
     retrieve(environmentTemplateID, options) {
-        return this._client.get(utils_path_path `/agents/environments/templates/${environmentTemplateID}`, templates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/environments/templates/${environmentTemplateID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -130287,7 +130431,7 @@ class Templates extends resource_APIResource {
      * ```
      */
     update(environmentTemplateID, body = {}, options) {
-        return this._client.post(utils_path_path `/agents/environments/templates/${environmentTemplateID}`, templates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/agents/environments/templates/${environmentTemplateID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130301,7 +130445,7 @@ class Templates extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/agents/environments/templates', (CursorPage), templates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/agents/environments/templates', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130322,7 +130466,7 @@ class Templates extends resource_APIResource {
      * ```
      */
     delete(environmentTemplateID, options) {
-        return this._client.delete(utils_path_path `/agents/environments/templates/${environmentTemplateID}`, templates_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/agents/environments/templates/${environmentTemplateID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -130341,9 +130485,6 @@ class Templates extends resource_APIResource {
 
 
 
-function environments_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class environments_Environments extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -130364,7 +130505,7 @@ class environments_Environments extends resource_APIResource {
      */
     create(params, options) {
         const { 'Idempotency-Key': idempotencyKey, ...body } = params;
-        return this._client.post('/agents/environments', environments_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/agents/environments', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([
@@ -130391,7 +130532,7 @@ class environments_Environments extends resource_APIResource {
      * ```
      */
     retrieve(environmentID, options) {
-        return this._client.get(utils_path_path `/agents/environments/${environmentID}`, environments_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/environments/${environmentID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -130404,7 +130545,7 @@ class environments_Environments extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/agents/environments', EnvironmentInfosPage, environments_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/agents/environments', EnvironmentInfosPage, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130430,9 +130571,6 @@ environments_Environments.Templates = Templates;
 
 
 
-function sessions_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class sessions_Sessions extends resource_APIResource {
     list(storeID, query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['limit', 'page'], options);
@@ -130441,7 +130579,7 @@ class sessions_Sessions extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/agents/history_stores/${storeID}/sessions`, (pagination_TokenPage), sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/agents/history_stores/${storeID}/sessions`, (pagination_TokenPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130459,9 +130597,6 @@ class sessions_Sessions extends resource_APIResource {
 
 
 
-function history_stores_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class HistoryStores extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -130479,7 +130614,7 @@ class HistoryStores extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/agents/history_stores', history_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/agents/history_stores', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130498,7 +130633,7 @@ class HistoryStores extends resource_APIResource {
      * ```
      */
     retrieve(storeID, options) {
-        return this._client.get(utils_path_path `/agents/history_stores/${storeID}`, history_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/history_stores/${storeID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -130517,7 +130652,7 @@ class HistoryStores extends resource_APIResource {
      * ```
      */
     update(storeID, body, options) {
-        return this._client.post(utils_path_path `/agents/history_stores/${storeID}`, history_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/agents/history_stores/${storeID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130531,7 +130666,7 @@ class HistoryStores extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/agents/history_stores', (pagination_TokenPage), history_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/agents/history_stores', (pagination_TokenPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130548,7 +130683,7 @@ class HistoryStores extends resource_APIResource {
      * ```
      */
     delete(storeID, options) {
-        return this._client.delete(utils_path_path `/agents/history_stores/${storeID}`, history_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/agents/history_stores/${storeID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -130564,9 +130699,6 @@ HistoryStores.Sessions = sessions_Sessions;
 
 
 
-function notes_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Notes extends resource_APIResource {
     /**
      * Create a memory note.
@@ -130581,7 +130713,7 @@ class Notes extends resource_APIResource {
      * ```
      */
     create(storeID, body, options) {
-        return this._client.post(utils_path_path `/agents/memory_stores/${storeID}/notes`, notes_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/agents/memory_stores/${storeID}/notes`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130602,7 +130734,7 @@ class Notes extends resource_APIResource {
      */
     retrieve(noteID, params, options) {
         const { store_id } = params;
-        return this._client.get(utils_path_path `/agents/memory_stores/${store_id}/notes/${noteID}`, notes_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/memory_stores/${store_id}/notes/${noteID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -130626,7 +130758,7 @@ class Notes extends resource_APIResource {
      */
     update(noteID, params, options) {
         const { store_id, ...body } = params;
-        return this._client.post(utils_path_path `/agents/memory_stores/${store_id}/notes/${noteID}`, notes_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/agents/memory_stores/${store_id}/notes/${noteID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130640,7 +130772,7 @@ class Notes extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/agents/memory_stores/${storeID}/notes`, (CursorPage), notes_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/agents/memory_stores/${storeID}/notes`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130661,7 +130793,7 @@ class Notes extends resource_APIResource {
      */
     delete(noteID, params, options) {
         const { store_id, expected_revision } = params;
-        return this._client.delete(utils_path_path `/agents/memory_stores/${store_id}/notes/${noteID}`, notes_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/agents/memory_stores/${store_id}/notes/${noteID}`, Promise.resolve(options).then((options) => ({
             query: { expected_revision },
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130679,9 +130811,6 @@ class Notes extends resource_APIResource {
 
 
 
-function memory_stores_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class memory_stores_MemoryStores extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -130699,7 +130828,7 @@ class memory_stores_MemoryStores extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/agents/memory_stores', memory_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/agents/memory_stores', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130718,7 +130847,7 @@ class memory_stores_MemoryStores extends resource_APIResource {
      * ```
      */
     retrieve(storeID, options) {
-        return this._client.get(utils_path_path `/agents/memory_stores/${storeID}`, memory_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/memory_stores/${storeID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -130736,7 +130865,7 @@ class memory_stores_MemoryStores extends resource_APIResource {
      * ```
      */
     update(storeID, body, options) {
-        return this._client.post(utils_path_path `/agents/memory_stores/${storeID}`, memory_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/agents/memory_stores/${storeID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130750,7 +130879,7 @@ class memory_stores_MemoryStores extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/agents/memory_stores', (pagination_TokenPage), memory_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/agents/memory_stores', (pagination_TokenPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130862,9 +130991,6 @@ _AgentResultArtifacts_resource = new WeakMap(), _AgentResultArtifacts_sessionID 
 
 
 
-function artifacts_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class artifacts_Artifacts extends resource_APIResource {
     /**
      * Retrieves immutable metadata for one durable session artifact. See
@@ -130881,7 +131007,7 @@ class artifacts_Artifacts extends resource_APIResource {
      */
     retrieve(artifactID, params, options) {
         const { session_id } = params;
-        return this._client.get(utils_path_path `/agents/sessions/${session_id}/artifacts/${artifactID}`, artifacts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/sessions/${session_id}/artifacts/${artifactID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -130894,7 +131020,7 @@ class artifacts_Artifacts extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/agents/sessions/${sessionID}/artifacts`, (CursorPage), artifacts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/agents/sessions/${sessionID}/artifacts`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -130917,7 +131043,7 @@ class artifacts_Artifacts extends resource_APIResource {
      */
     delete(artifactID, params, options) {
         const { session_id } = params;
-        return this._client.delete(utils_path_path `/agents/sessions/${session_id}/artifacts/${artifactID}`, artifacts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/agents/sessions/${session_id}/artifacts/${artifactID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -130942,7 +131068,7 @@ class artifacts_Artifacts extends resource_APIResource {
      */
     content(artifactID, params, options) {
         const { session_id } = params;
-        return this._client.get(utils_path_path `/agents/sessions/${session_id}/artifacts/${artifactID}/content`, artifacts_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/sessions/${session_id}/artifacts/${artifactID}/content`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([
                 { 'OpenAI-Beta': 'agents=v1', Accept: 'application/octet-stream' },
@@ -130963,9 +131089,6 @@ class artifacts_Artifacts extends resource_APIResource {
 
 
 
-function events_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class sessions_events_Events extends resource_APIResource {
     /**
      * Submits message, cancellation, tool-result, or computer-use approval-response
@@ -130983,13 +131106,12 @@ class sessions_events_Events extends resource_APIResource {
      *   {
      *     events: [
      *       {
-     *         request_id: 'request_id',
-     *         response: {
-     *           decision: 'approve',
-     *           type: 'mcp_tool_call',
+     *         outcome: {
+     *           input: 'string',
+     *           max_iterations: 0,
+     *           model: 'model',
      *         },
-     *         type:
-     *           'agent.session.input.mcp_approval_request_result',
+     *         type: 'agent.session.input.set_outcome',
      *       },
      *     ],
      *   },
@@ -130998,7 +131120,7 @@ class sessions_events_Events extends resource_APIResource {
      */
     create(sessionID, params, options) {
         const { 'Idempotency-Key': idempotencyKey, ...body } = params;
-        return this._client.post(utils_path_path `/agents/sessions/${sessionID}/events`, events_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/agents/sessions/${sessionID}/events`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([
@@ -131018,7 +131140,7 @@ class sessions_events_Events extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.get(utils_path_path `/agents/sessions/${sessionID}/events`, events_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/sessions/${sessionID}/events`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([
@@ -131039,9 +131161,6 @@ class sessions_events_Events extends resource_APIResource {
 
 
 
-function items_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Items extends resource_APIResource {
     list(sessionID, query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
@@ -131050,7 +131169,7 @@ class Items extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/agents/sessions/${sessionID}/items`, (CursorPage), items_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/agents/sessions/${sessionID}/items`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -131059,6 +131178,58 @@ class Items extends resource_APIResource {
     }
 }
 //# sourceMappingURL=items.mjs.map
+;// ./node_modules/openai/resources/beta/agents/sessions/outcome-evaluations.mjs
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+
+
+
+class OutcomeEvaluations extends resource_APIResource {
+    /**
+     * Returns one evaluation and its latest status.
+     *
+     * @example
+     * ```ts
+     * const outcomeEvaluation =
+     *   await client.beta.agents.sessions.outcomeEvaluations.retrieve(
+     *     'evaluation_id',
+     *     { session_id: 'session_id', outcome_id: 'outcome_id' },
+     *   );
+     * ```
+     */
+    retrieve(evaluationID, params, options) {
+        const { session_id, outcome_id } = params;
+        return this._client.get(utils_path_path `/agents/sessions/${session_id}/outcomes/${outcome_id}/evaluations/${evaluationID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Lists evaluations in turn order, including pending evaluations.
+     *
+     * @example
+     * ```ts
+     * // Automatically fetches more pages as needed.
+     * for await (const outcomeEvaluation of client.beta.agents.sessions.outcomeEvaluations.list(
+     *   'outcome_id',
+     *   { session_id: 'session_id' },
+     * )) {
+     *   // ...
+     * }
+     * ```
+     */
+    list(outcomeID, params, options) {
+        const { session_id, ...query } = params;
+        return this._client.getAPIList(utils_path_path `/agents/sessions/${session_id}/outcomes/${outcomeID}/evaluations`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+//# sourceMappingURL=outcome-evaluations.mjs.map
 ;// ./node_modules/openai/resources/beta/agents/sessions/traces.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
@@ -131066,9 +131237,6 @@ class Items extends resource_APIResource {
 
 
 
-function traces_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Traces extends resource_APIResource {
     list(sessionID, query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
@@ -131077,7 +131245,7 @@ class Traces extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/agents/sessions/${sessionID}/traces`, (CursorPage), traces_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/agents/sessions/${sessionID}/traces`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -131092,9 +131260,6 @@ class Traces extends resource_APIResource {
 
 
 
-function subagents_items_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class items_Items extends resource_APIResource {
     /**
      * Lists this subagent's own items across all of its turns. See
@@ -131113,7 +131278,7 @@ class items_Items extends resource_APIResource {
      */
     list(subagentID, params, options) {
         const { session_id, ...query } = params;
-        return this._client.getAPIList(utils_path_path `/agents/sessions/${session_id}/subagents/${subagentID}/items`, (CursorPage), subagents_items_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/agents/sessions/${session_id}/subagents/${subagentID}/items`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -131128,9 +131293,6 @@ class items_Items extends resource_APIResource {
 
 
 
-function turns_items_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class turns_items_Items extends resource_APIResource {
     /**
      * Lists items belonging to one turn of this subagent. See
@@ -131149,7 +131311,7 @@ class turns_items_Items extends resource_APIResource {
      */
     list(turnID, params, options) {
         const { session_id, subagent_id, ...query } = params;
-        return this._client.getAPIList(utils_path_path `/agents/sessions/${session_id}/subagents/${subagent_id}/turns/${turnID}/items`, (CursorPage), turns_items_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/agents/sessions/${session_id}/subagents/${subagent_id}/turns/${turnID}/items`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -131166,9 +131328,6 @@ class turns_items_Items extends resource_APIResource {
 
 
 
-function turns_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Turns extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -131192,7 +131351,7 @@ class Turns extends resource_APIResource {
      */
     retrieve(turnID, params, options) {
         const { session_id, subagent_id } = params;
-        return this._client.get(utils_path_path `/agents/sessions/${session_id}/subagents/${subagent_id}/turns/${turnID}`, turns_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/sessions/${session_id}/subagents/${subagent_id}/turns/${turnID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -131215,7 +131374,7 @@ class Turns extends resource_APIResource {
      */
     list(subagentID, params, options) {
         const { session_id, ...query } = params;
-        return this._client.getAPIList(utils_path_path `/agents/sessions/${session_id}/subagents/${subagentID}/turns`, (CursorPage), turns_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/agents/sessions/${session_id}/subagents/${subagentID}/turns`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -131236,9 +131395,6 @@ Turns.Items = turns_items_Items;
 
 
 
-function subagents_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Subagents extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -131260,7 +131416,7 @@ class Subagents extends resource_APIResource {
      */
     retrieve(subagentID, params, options) {
         const { session_id } = params;
-        return this._client.get(utils_path_path `/agents/sessions/${session_id}/subagents/${subagentID}`, subagents_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/sessions/${session_id}/subagents/${subagentID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -131273,7 +131429,7 @@ class Subagents extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/agents/sessions/${sessionID}/subagents`, (CursorPage), subagents_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/agents/sessions/${sessionID}/subagents`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -131290,9 +131446,6 @@ Subagents.Turns = Turns;
 
 
 
-function sessions_turns_items_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class sessions_turns_items_Items extends resource_APIResource {
     /**
      * Lists items belonging to one root-agent turn, including its interactions with
@@ -131312,7 +131465,7 @@ class sessions_turns_items_Items extends resource_APIResource {
      */
     list(turnID, params, options) {
         const { session_id, ...query } = params;
-        return this._client.getAPIList(utils_path_path `/agents/sessions/${session_id}/turns/${turnID}/items`, (ConversationCursorPage), sessions_turns_items_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/agents/sessions/${session_id}/turns/${turnID}/items`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -131330,9 +131483,6 @@ class sessions_turns_items_Items extends resource_APIResource {
 
 
 
-function turns_turns_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class turns_Turns extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -131354,7 +131504,7 @@ class turns_Turns extends resource_APIResource {
      */
     retrieve(turnID, params, options) {
         const { session_id } = params;
-        return this._client.get(utils_path_path `/agents/sessions/${session_id}/turns/${turnID}`, turns_turns_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/sessions/${session_id}/turns/${turnID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -131367,7 +131517,7 @@ class turns_Turns extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/agents/sessions/${sessionID}/turns`, (CursorPage), turns_turns_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/agents/sessions/${sessionID}/turns`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -132374,9 +132524,8 @@ function captureCreationTools(body, options) {
 
 
 
-function sessions_sessions_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
+
+
 function sessions_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
@@ -132389,11 +132538,12 @@ class sessions_sessions_Sessions extends resource_APIResource {
         this.events = new sessions_events_Events(this._client);
         this.traces = new Traces(this._client);
         this.turns = new turns_Turns(this._client);
+        this.outcomeEvaluations = new OutcomeEvaluations(this._client);
     }
     create(body, options) {
         const creation = captureCreationTools(body, options);
         const output = captureAgentOutput(creation.body, creation.options);
-        const request = (body, options) => this._client.post('/agents/sessions', sessions_sessions_resolveResourceRequestOptions(options, (options) => sessions_withBodyFinalization({
+        const request = (body, options) => this._client.post('/agents/sessions', Promise.resolve(options).then((options) => sessions_withBodyFinalization({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -132420,7 +132570,7 @@ class sessions_sessions_Sessions extends resource_APIResource {
      * ```
      */
     retrieve(sessionID, options) {
-        return this._client.get(utils_path_path `/agents/sessions/${sessionID}`, sessions_sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/sessions/${sessionID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -132439,7 +132589,7 @@ class sessions_sessions_Sessions extends resource_APIResource {
      * ```
      */
     update(sessionID, body = {}, options) {
-        return this._client.post(utils_path_path `/agents/sessions/${sessionID}`, sessions_sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/agents/sessions/${sessionID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -132447,13 +132597,13 @@ class sessions_sessions_Sessions extends resource_APIResource {
         })));
     }
     list(query = {}, options) {
-        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'agent_id', 'limit', 'metadata', 'order'], options);
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'agent_id', 'fleet_id', 'limit', 'metadata', 'order'], options);
         if (normalizedOptions !== undefined) {
             options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/agents/sessions', (CursorPage), sessions_sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/agents/sessions', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -132475,7 +132625,7 @@ class sessions_sessions_Sessions extends resource_APIResource {
      * ```
      */
     delete(sessionID, options) {
-        return this._client.delete(utils_path_path `/agents/sessions/${sessionID}`, sessions_sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/agents/sessions/${sessionID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -132492,6 +132642,7 @@ sessions_sessions_Sessions.Items = Items;
 sessions_sessions_Sessions.Events = sessions_events_Events;
 sessions_sessions_Sessions.Traces = Traces;
 sessions_sessions_Sessions.Turns = turns_Turns;
+sessions_sessions_Sessions.OutcomeEvaluations = OutcomeEvaluations;
 //# sourceMappingURL=sessions.mjs.map
 ;// ./node_modules/openai/resources/beta/agents/vaults/credentials.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
@@ -132500,9 +132651,6 @@ sessions_sessions_Sessions.Turns = turns_Turns;
 
 
 
-function credentials_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class credentials_Credentials extends resource_APIResource {
     /**
      * Creates a vault credential. Secret values are write-only and are never returned.
@@ -132526,7 +132674,7 @@ class credentials_Credentials extends resource_APIResource {
      * ```
      */
     create(vaultID, body, options) {
-        return this._client.post(utils_path_path `/vaults/${vaultID}/credentials`, credentials_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/vaults/${vaultID}/credentials`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -132548,7 +132696,7 @@ class credentials_Credentials extends resource_APIResource {
      */
     retrieve(credentialID, params, options) {
         const { vault_id } = params;
-        return this._client.get(utils_path_path `/vaults/${vault_id}/credentials/${credentialID}`, credentials_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/vaults/${vault_id}/credentials/${credentialID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -132572,7 +132720,7 @@ class credentials_Credentials extends resource_APIResource {
      */
     update(credentialID, params, options) {
         const { vault_id, ...body } = params;
-        return this._client.post(utils_path_path `/vaults/${vault_id}/credentials/${credentialID}`, credentials_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/vaults/${vault_id}/credentials/${credentialID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -132586,7 +132734,7 @@ class credentials_Credentials extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/vaults/${vaultID}/credentials`, (CursorPage), credentials_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/vaults/${vaultID}/credentials`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -132608,7 +132756,7 @@ class credentials_Credentials extends resource_APIResource {
      */
     delete(credentialID, params, options) {
         const { vault_id } = params;
-        return this._client.delete(utils_path_path `/vaults/${vault_id}/credentials/${credentialID}`, credentials_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/vaults/${vault_id}/credentials/${credentialID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -132625,9 +132773,6 @@ class credentials_Credentials extends resource_APIResource {
 
 
 
-function vaults_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class vaults_Vaults extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -132643,7 +132788,7 @@ class vaults_Vaults extends resource_APIResource {
      * ```
      */
     create(body = {}, options) {
-        return this._client.post('/vaults', vaults_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/vaults', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -132662,7 +132807,7 @@ class vaults_Vaults extends resource_APIResource {
      * ```
      */
     retrieve(vaultID, options) {
-        return this._client.get(utils_path_path `/vaults/${vaultID}`, vaults_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/vaults/${vaultID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -132682,7 +132827,7 @@ class vaults_Vaults extends resource_APIResource {
      * ```
      */
     update(vaultID, body, options) {
-        return this._client.post(utils_path_path `/vaults/${vaultID}`, vaults_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/vaults/${vaultID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -132696,7 +132841,7 @@ class vaults_Vaults extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/vaults', (CursorPage), vaults_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/vaults', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -132715,7 +132860,7 @@ class vaults_Vaults extends resource_APIResource {
      * ```
      */
     delete(vaultID, options) {
-        return this._client.delete(utils_path_path `/vaults/${vaultID}`, vaults_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/vaults/${vaultID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -132743,9 +132888,6 @@ vaults_Vaults.Credentials = credentials_Credentials;
 
 
 
-function agents_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class agents_Agents extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -132768,7 +132910,7 @@ class agents_Agents extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/agents', agents_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/agents', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -132785,7 +132927,7 @@ class agents_Agents extends resource_APIResource {
      * ```
      */
     retrieve(agentID, options) {
-        return this._client.get(utils_path_path `/agents/${agentID}`, agents_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/agents/${agentID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -132801,7 +132943,7 @@ class agents_Agents extends resource_APIResource {
      * ```
      */
     update(agentID, body = {}, options) {
-        return this._client.post(utils_path_path `/agents/${agentID}`, agents_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/agents/${agentID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -132815,7 +132957,7 @@ class agents_Agents extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/agents', (CursorPage), agents_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/agents', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -132834,7 +132976,7 @@ class agents_Agents extends resource_APIResource {
      * ```
      */
     delete(agentID, options) {
-        return this._client.delete(utils_path_path `/agents/${agentID}`, agents_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/agents/${agentID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -132853,9 +132995,6 @@ agents_Agents.MemoryStores = memory_stores_MemoryStores;
 
 
 
-function chatkit_sessions_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class chatkit_sessions_Sessions extends resource_APIResource {
     /**
      * Create a ChatKit session.
@@ -132870,7 +133009,7 @@ class chatkit_sessions_Sessions extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/chatkit/sessions', chatkit_sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/chatkit/sessions', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'chatkit_beta=v1' }, options?.headers]),
@@ -132889,7 +133028,7 @@ class chatkit_sessions_Sessions extends resource_APIResource {
      * ```
      */
     cancel(sessionID, options) {
-        return this._client.post(utils_path_path `/chatkit/sessions/${sessionID}/cancel`, chatkit_sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/chatkit/sessions/${sessionID}/cancel`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'chatkit_beta=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -132904,9 +133043,6 @@ class chatkit_sessions_Sessions extends resource_APIResource {
 
 
 
-function threads_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class threads_Threads extends resource_APIResource {
     /**
      * Retrieve a ChatKit thread by its identifier.
@@ -132918,7 +133054,7 @@ class threads_Threads extends resource_APIResource {
      * ```
      */
     retrieve(threadID, options) {
-        return this._client.get(utils_path_path `/chatkit/threads/${threadID}`, threads_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/chatkit/threads/${threadID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'chatkit_beta=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -132931,7 +133067,7 @@ class threads_Threads extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/chatkit/threads', (ConversationCursorPage), threads_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/chatkit/threads', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'chatkit_beta=v1' }, options?.headers]),
@@ -132949,7 +133085,7 @@ class threads_Threads extends resource_APIResource {
      * ```
      */
     delete(threadID, options) {
-        return this._client.delete(utils_path_path `/chatkit/threads/${threadID}`, threads_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/chatkit/threads/${threadID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'chatkit_beta=v1' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -132962,7 +133098,7 @@ class threads_Threads extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/chatkit/threads/${threadID}/items`, (ConversationCursorPage), threads_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/chatkit/threads/${threadID}/items`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'chatkit_beta=v1' }, options?.headers]),
@@ -132995,9 +133131,6 @@ ChatKit.Threads = threads_Threads;
 
 
 
-function input_items_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Create and manage model responses.
  */
@@ -133010,7 +133143,7 @@ class InputItems extends resource_APIResource {
         }
         params = params;
         const { betas, ...query } = params ?? {};
-        return this._client.getAPIList(utils_path_path `/responses/${responseID}/input_items?beta=true`, (CursorPage), input_items_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/responses/${responseID}/input_items?beta=true`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([
@@ -133026,9 +133159,6 @@ class InputItems extends resource_APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function input_tokens_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Create and manage model responses.
  */
@@ -133047,7 +133177,7 @@ class InputTokens extends resource_APIResource {
      */
     count(params = {}, options) {
         const { betas, ...body } = params ?? {};
-        return this._client.post('/responses/input_tokens?beta=true', input_tokens_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/responses/input_tokens?beta=true', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([
@@ -133069,9 +133199,6 @@ class InputTokens extends resource_APIResource {
 
 
 
-function responses_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 function responses_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
@@ -133086,7 +133213,7 @@ class Responses extends resource_APIResource {
     }
     create(params, options) {
         const { betas, ...body } = params;
-        return this._client.post('/responses?beta=true', responses_resolveResourceRequestOptions(options, (options) => responses_withBodyFinalization({
+        return this._client.post('/responses?beta=true', Promise.resolve(options).then((options) => responses_withBodyFinalization({
             body,
             ...options,
             headers: headers_buildHeaders([
@@ -133105,7 +133232,7 @@ class Responses extends resource_APIResource {
         }
         params = params;
         const { betas, ...query } = params ?? {};
-        return this._client.get(utils_path_path `/responses/${responseID}?beta=true`, responses_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/responses/${responseID}?beta=true`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([
@@ -133128,7 +133255,7 @@ class Responses extends resource_APIResource {
      */
     delete(responseID, params = {}, options) {
         const { betas } = params ?? {};
-        return this._client.delete(utils_path_path `/responses/${responseID}?beta=true`, responses_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/responses/${responseID}?beta=true`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([
                 {
@@ -133154,7 +133281,7 @@ class Responses extends resource_APIResource {
      */
     cancel(responseID, params = {}, options) {
         const { betas } = params ?? {};
-        return this._client.post(utils_path_path `/responses/${responseID}/cancel?beta=true`, responses_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/responses/${responseID}/cancel?beta=true`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([
                 { ...(betas?.toString() != null ? { 'openai-beta': betas?.toString() } : undefined) },
@@ -133181,7 +133308,7 @@ class Responses extends resource_APIResource {
      */
     compact(params, options) {
         const { betas, ...body } = params;
-        return this._client.post('/responses/compact?beta=true', responses_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/responses/compact?beta=true', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([
@@ -133202,9 +133329,6 @@ Responses.InputTokens = InputTokens;
 
 
 
-function messages_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Build Assistants that can call models and use tools.
  *
@@ -133212,12 +133336,15 @@ function messages_resolveResourceRequestOptions(options, buildOptions) {
  */
 class threads_messages_Messages extends resource_APIResource {
     /**
-     * Create a message.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Create a message.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     create(threadID, body, options) {
-        return this._client.post(utils_path_path `/threads/${threadID}/messages`, messages_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/threads/${threadID}/messages`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -133225,26 +133352,32 @@ class threads_messages_Messages extends resource_APIResource {
         })));
     }
     /**
-     * Retrieve a message.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Retrieve a message.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     retrieve(messageID, params, options) {
         const { thread_id } = params;
-        return this._client.get(utils_path_path `/threads/${thread_id}/messages/${messageID}`, messages_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/threads/${thread_id}/messages/${messageID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
         })));
     }
     /**
-     * Modifies a message.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Modifies a message.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     update(messageID, params, options) {
         const { thread_id, ...body } = params;
-        return this._client.post(utils_path_path `/threads/${thread_id}/messages/${messageID}`, messages_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/threads/${thread_id}/messages/${messageID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -133258,7 +133391,7 @@ class threads_messages_Messages extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/threads/${threadID}/messages`, (CursorPage), messages_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/threads/${threadID}/messages`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -133266,13 +133399,16 @@ class threads_messages_Messages extends resource_APIResource {
         })));
     }
     /**
-     * Deletes a message.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Deletes a message.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     delete(messageID, params, options) {
         const { thread_id } = params;
-        return this._client.delete(utils_path_path `/threads/${thread_id}/messages/${messageID}`, messages_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/threads/${thread_id}/messages/${messageID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -133286,9 +133422,6 @@ class threads_messages_Messages extends resource_APIResource {
 
 
 
-function steps_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Build Assistants that can call models and use tools.
  *
@@ -133296,13 +133429,16 @@ function steps_resolveResourceRequestOptions(options, buildOptions) {
  */
 class Steps extends resource_APIResource {
     /**
-     * Retrieves a run step.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Retrieves a run step.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     retrieve(stepID, params, options) {
         const { thread_id, run_id, ...query } = params;
-        return this._client.get(utils_path_path `/threads/${thread_id}/runs/${run_id}/steps/${stepID}`, steps_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/threads/${thread_id}/runs/${run_id}/steps/${stepID}`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -133310,13 +133446,16 @@ class Steps extends resource_APIResource {
         })));
     }
     /**
-     * Returns a list of run steps belonging to a run.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Returns a list of run steps belonging to a run.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     list(runID, params, options) {
         const { thread_id, ...query } = params;
-        return this._client.getAPIList(utils_path_path `/threads/${thread_id}/runs/${runID}/steps`, (CursorPage), steps_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/threads/${thread_id}/runs/${runID}/steps`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -133505,8 +133644,21 @@ const base64_fromBase64 = (str) => {
     }
     throw new OpenAIError('Cannot decode base64 string; Expected `Buffer` or `atob` to be defined');
 };
+// Array.from grows the result as it consumes the typed array iterator.
+function copyFloats(values) {
+    const result = new Array(values.length);
+    for (let i = 0; i < values.length; i++) {
+        // Array.from creates own properties even if a prototype defines a
+        // read-only index or a setter. Preserve that behavior on unusual hosts.
+        if (i in Array.prototype) {
+            return Array.from(values);
+        }
+        result[i] = values[i];
+    }
+    return result;
+}
 /**
- * Converts a Base64 encoded string to a Float32Array.
+ * Converts a Base64 encoded string to an array of Float32 values.
  * @param base64Str - The Base64 encoded string.
  * @returns An Array of numbers interpreted as Float32 values.
  */
@@ -133517,7 +133669,7 @@ const toFloat32Array = (base64Str) => {
         if (buf.length % Float32Array.BYTES_PER_ELEMENT !== 0) {
             throw new RangeError('Invalid base64-encoded float32 array: byte length must be a multiple of 4');
         }
-        return Array.from(new Float32Array(buf.buffer, buf.byteOffset, buf.length / Float32Array.BYTES_PER_ELEMENT));
+        return copyFloats(new Float32Array(buf.buffer, buf.byteOffset, buf.length / Float32Array.BYTES_PER_ELEMENT));
     }
     else {
         // for legacy web platform APIs
@@ -133527,7 +133679,7 @@ const toFloat32Array = (base64Str) => {
         for (let i = 0; i < len; i++) {
             bytes[i] = binaryStr.charCodeAt(i);
         }
-        return Array.from(new Float32Array(bytes.buffer));
+        return copyFloats(new Float32Array(bytes.buffer));
     }
 };
 //# sourceMappingURL=base64.mjs.map
@@ -134604,9 +134756,6 @@ function AssistantStream_assertNever(_x) {
 
 
 
-function runs_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 function runs_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
@@ -134622,7 +134771,7 @@ class Runs extends resource_APIResource {
     }
     create(threadID, params, options) {
         const { include, ...body } = params;
-        return this._client.post(utils_path_path `/threads/${threadID}/runs`, runs_resolveResourceRequestOptions(options, (options) => runs_withBodyFinalization({
+        return this._client.post(utils_path_path `/threads/${threadID}/runs`, Promise.resolve(options).then((options) => runs_withBodyFinalization({
             query: { include },
             body,
             ...options,
@@ -134648,26 +134797,32 @@ class Runs extends resource_APIResource {
         return AssistantStream.createAssistantStream(threadId, this._client.beta.threads.runs, body, options);
     }
     /**
-     * Retrieves a run.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Retrieves a run.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     retrieve(runID, params, options) {
         const { thread_id } = params;
-        return this._client.get(utils_path_path `/threads/${thread_id}/runs/${runID}`, runs_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/threads/${thread_id}/runs/${runID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
         })));
     }
     /**
-     * Modifies a run.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Modifies a run.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     update(runID, params, options) {
         const { thread_id, ...body } = params;
-        return this._client.post(utils_path_path `/threads/${thread_id}/runs/${runID}`, runs_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/threads/${thread_id}/runs/${runID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -134681,7 +134836,7 @@ class Runs extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/threads/${threadID}/runs`, (CursorPage), runs_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/threads/${threadID}/runs`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -134689,13 +134844,16 @@ class Runs extends resource_APIResource {
         })));
     }
     /**
-     * Cancels a run that is `in_progress`.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Cancels a run that is `in_progress`.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     cancel(runID, params, options) {
         const { thread_id } = params;
-        return this._client.post(utils_path_path `/threads/${thread_id}/runs/${runID}/cancel`, runs_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/threads/${thread_id}/runs/${runID}/cancel`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -134717,7 +134875,7 @@ class Runs extends resource_APIResource {
     }
     submitToolOutputs(runID, params, options) {
         const { thread_id, ...body } = params;
-        return this._client.post(utils_path_path `/threads/${thread_id}/runs/${runID}/submit_tool_outputs`, runs_resolveResourceRequestOptions(options, (options) => runs_withBodyFinalization({
+        return this._client.post(utils_path_path `/threads/${thread_id}/runs/${runID}/submit_tool_outputs`, Promise.resolve(options).then((options) => runs_withBodyFinalization({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -134754,9 +134912,6 @@ Runs.Steps = Steps;
 
 
 
-function threads_threads_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 function threads_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
@@ -134772,12 +134927,15 @@ class threads_threads_Threads extends resource_APIResource {
         this.messages = new threads_messages_Messages(this._client);
     }
     /**
-     * Create a thread.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Create a thread.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     create(body = {}, options) {
-        return this._client.post('/threads', threads_threads_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/threads', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -134785,24 +134943,30 @@ class threads_threads_Threads extends resource_APIResource {
         })));
     }
     /**
-     * Retrieves a thread.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Retrieves a thread.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     retrieve(threadID, options) {
-        return this._client.get(utils_path_path `/threads/${threadID}`, threads_threads_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/threads/${threadID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
         })));
     }
     /**
-     * Modifies a thread.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Modifies a thread.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     update(threadID, body, options) {
-        return this._client.post(utils_path_path `/threads/${threadID}`, threads_threads_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/threads/${threadID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -134810,19 +134974,22 @@ class threads_threads_Threads extends resource_APIResource {
         })));
     }
     /**
-     * Delete a thread.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Delete a thread.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     delete(threadID, options) {
-        return this._client.delete(utils_path_path `/threads/${threadID}`, threads_threads_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/threads/${threadID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
         })));
     }
     createAndRun(body, options) {
-        return this._client.post('/threads/runs', threads_threads_resolveResourceRequestOptions(options, (options) => threads_withBodyFinalization({
+        return this._client.post('/threads/runs', Promise.resolve(options).then((options) => threads_withBodyFinalization({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -134964,9 +135131,6 @@ beta_Beta.Threads = threads_threads_Threads;
 ;// ./node_modules/openai/resources/completions.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
-function resources_completions_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 function completions_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
@@ -134975,7 +135139,7 @@ function completions_withBodyFinalization(options, finalization) {
  */
 class resources_completions_Completions extends resource_APIResource {
     create(body, options) {
-        return this._client.post('/completions', resources_completions_resolveResourceRequestOptions(options, (options) => completions_withBodyFinalization({ body, ...options, stream: body.stream ?? false, __security: { bearerAuth: true } }, { streamFromBody: true })));
+        return this._client.post('/completions', Promise.resolve(options).then((options) => completions_withBodyFinalization({ body, ...options, stream: body.stream ?? false, __security: { bearerAuth: true } }, { streamFromBody: true })));
     }
 }
 //# sourceMappingURL=completions.mjs.map
@@ -134984,16 +135148,13 @@ class resources_completions_Completions extends resource_APIResource {
 
 
 
-function content_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Content extends resource_APIResource {
     /**
      * Retrieve Container File Content
      */
     retrieve(fileID, params, options) {
         const { container_id } = params;
-        return this._client.get(utils_path_path `/containers/${container_id}/files/${fileID}/content`, content_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/containers/${container_id}/files/${fileID}/content`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ Accept: 'application/binary' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -135012,9 +135173,6 @@ class Content extends resource_APIResource {
 
 
 
-function files_files_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 function files_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
@@ -135030,14 +135188,17 @@ class files_files_Files extends resource_APIResource {
      * a JSON request with a file ID.
      */
     create(containerID, body, options) {
-        return this._client.post(utils_path_path `/containers/${containerID}/files`, files_files_resolveResourceRequestOptions(options, (options) => uploads_maybeMultipartFormRequestOptions(files_withBodyFinalization({ body, ...options, __security: { bearerAuth: true } }, { finalizeMultipart: true }), this._client)));
+        return this._client.post(utils_path_path `/containers/${containerID}/files`, Promise.resolve(options).then((options) => uploads_maybeMultipartFormRequestOptions(files_withBodyFinalization({ body, ...options, __security: { bearerAuth: true } }, { finalizeMultipart: true }), this._client)));
     }
     /**
      * Retrieve Container File
      */
     retrieve(fileID, params, options) {
         const { container_id } = params;
-        return this._client.get(utils_path_path `/containers/${container_id}/files/${fileID}`, files_files_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/containers/${container_id}/files/${fileID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     list(containerID, query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
@@ -135046,7 +135207,7 @@ class files_files_Files extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/containers/${containerID}/files`, (CursorPage), files_files_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/containers/${containerID}/files`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -135057,7 +135218,7 @@ class files_files_Files extends resource_APIResource {
      */
     delete(fileID, params, options) {
         const { container_id } = params;
-        return this._client.delete(utils_path_path `/containers/${container_id}/files/${fileID}`, files_files_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/containers/${container_id}/files/${fileID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -135075,9 +135236,6 @@ files_files_Files.Content = Content;
 
 
 
-function containers_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Containers extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -135087,7 +135245,7 @@ class Containers extends resource_APIResource {
      * Create Container
      */
     create(body, options) {
-        return this._client.post('/containers', containers_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/containers', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -135097,7 +135255,10 @@ class Containers extends resource_APIResource {
      * Retrieve Container
      */
     retrieve(containerID, options) {
-        return this._client.get(utils_path_path `/containers/${containerID}`, containers_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/containers/${containerID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     list(query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'name', 'order'], options);
@@ -135106,7 +135267,7 @@ class Containers extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/containers', (CursorPage), containers_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/containers', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -135116,7 +135277,7 @@ class Containers extends resource_APIResource {
      * Delete Container
      */
     delete(containerID, options) {
-        return this._client.delete(utils_path_path `/containers/${containerID}`, containers_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/containers/${containerID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -135129,9 +135290,6 @@ Containers.Files = files_files_Files;
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function content_provenance_checks_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class ContentProvenanceChecks extends resource_APIResource {
     /**
      * Check whether an image or audio file contains known OpenAI provenance signals.
@@ -135145,7 +135303,7 @@ class ContentProvenanceChecks extends resource_APIResource {
      * company's model, which the tool currently does not detect.
      */
     create(body, options) {
-        return this._client.post('/content_provenance_checks', content_provenance_checks_resolveResourceRequestOptions(options, (options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
+        return this._client.post('/content_provenance_checks', Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
 }
 //# sourceMappingURL=content-provenance-checks.mjs.map
@@ -135155,9 +135313,6 @@ class ContentProvenanceChecks extends resource_APIResource {
 
 
 
-function conversations_items_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Manage conversations and conversation items.
  */
@@ -135167,7 +135322,7 @@ class conversations_items_Items extends resource_APIResource {
      */
     create(conversationID, params, options) {
         const { include, ...body } = params;
-        return this._client.post(utils_path_path `/conversations/${conversationID}/items`, conversations_items_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/conversations/${conversationID}/items`, Promise.resolve(options).then((options) => ({
             query: { include },
             body,
             ...options,
@@ -135179,7 +135334,7 @@ class conversations_items_Items extends resource_APIResource {
      */
     retrieve(itemID, params, options) {
         const { conversation_id, ...query } = params;
-        return this._client.get(utils_path_path `/conversations/${conversation_id}/items/${itemID}`, conversations_items_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/conversations/${conversation_id}/items/${itemID}`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -135192,7 +135347,7 @@ class conversations_items_Items extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/conversations/${conversationID}/items`, (ConversationCursorPage), conversations_items_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/conversations/${conversationID}/items`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -135203,7 +135358,10 @@ class conversations_items_Items extends resource_APIResource {
      */
     delete(itemID, params, options) {
         const { conversation_id } = params;
-        return this._client.delete(utils_path_path `/conversations/${conversation_id}/items/${itemID}`, conversations_items_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.delete(utils_path_path `/conversations/${conversation_id}/items/${itemID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 //# sourceMappingURL=items.mjs.map
@@ -135213,9 +135371,6 @@ class conversations_items_Items extends resource_APIResource {
 
 
 
-function conversations_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Manage conversations and conversation items.
  */
@@ -135228,7 +135383,7 @@ class Conversations extends resource_APIResource {
      * Create a conversation.
      */
     create(body = {}, options) {
-        return this._client.post('/conversations', conversations_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/conversations', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -135238,13 +135393,16 @@ class Conversations extends resource_APIResource {
      * Get a conversation
      */
     retrieve(conversationID, options) {
-        return this._client.get(utils_path_path `/conversations/${conversationID}`, conversations_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/conversations/${conversationID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Update a conversation
      */
     update(conversationID, body, options) {
-        return this._client.post(utils_path_path `/conversations/${conversationID}`, conversations_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/conversations/${conversationID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -135254,7 +135412,10 @@ class Conversations extends resource_APIResource {
      * Delete a conversation. Items in the conversation will not be deleted.
      */
     delete(conversationID, options) {
-        return this._client.delete(utils_path_path `/conversations/${conversationID}`, conversations_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.delete(utils_path_path `/conversations/${conversationID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 Conversations.Items = conversations_items_Items;
@@ -135262,16 +135423,13 @@ Conversations.Items = conversations_items_Items;
 ;// ./node_modules/openai/resources/decisions.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
-function decisions_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Decisions extends resource_APIResource {
     /**
      * Use this endpoint to quickly answer classification or scoring questions about
      * some input. You can ask multiple questions in one request.
      */
     create(body, options) {
-        return this._client.post('/decisions', decisions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/decisions', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -135353,9 +135511,6 @@ class Embeddings extends resource_APIResource {
 
 
 
-function output_items_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Manage and run evals in the OpenAI platform.
  *
@@ -135365,28 +135520,29 @@ class OutputItems extends resource_APIResource {
     /**
      * Get an evaluation run output item by ID.
      *
-     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
-     * 2026.
+     * The Evals API shut down on November 30, 2026.
      * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
      *
      * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     retrieve(outputItemID, params, options) {
         const { eval_id, run_id } = params;
-        return this._client.get(utils_path_path `/evals/${eval_id}/runs/${run_id}/output_items/${outputItemID}`, output_items_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/evals/${eval_id}/runs/${run_id}/output_items/${outputItemID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Get a list of output items for an evaluation run.
      *
-     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
-     * 2026.
+     * The Evals API shut down on November 30, 2026.
      * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
      *
      * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     list(runID, params, options) {
         const { eval_id, ...query } = params;
-        return this._client.getAPIList(utils_path_path `/evals/${eval_id}/runs/${runID}/output_items`, (CursorPage), output_items_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/evals/${eval_id}/runs/${runID}/output_items`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -135402,9 +135558,6 @@ class OutputItems extends resource_APIResource {
 
 
 
-function runs_runs_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Manage and run evals in the OpenAI platform.
  *
@@ -135420,14 +135573,13 @@ class runs_Runs extends resource_APIResource {
      * model configuration to use to test. The datasource will be validated against the
      * schema specified in the config of the evaluation.
      *
-     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
-     * 2026.
+     * The Evals API shut down on November 30, 2026.
      * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
      *
      * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     create(evalID, body, options) {
-        return this._client.post(utils_path_path `/evals/${evalID}/runs`, runs_runs_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/evals/${evalID}/runs`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -135436,15 +135588,17 @@ class runs_Runs extends resource_APIResource {
     /**
      * Get an evaluation run by ID.
      *
-     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
-     * 2026.
+     * The Evals API shut down on November 30, 2026.
      * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
      *
      * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     retrieve(runID, params, options) {
         const { eval_id } = params;
-        return this._client.get(utils_path_path `/evals/${eval_id}/runs/${runID}`, runs_runs_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/evals/${eval_id}/runs/${runID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     list(evalID, query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'status'], options);
@@ -135453,7 +135607,7 @@ class runs_Runs extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/evals/${evalID}/runs`, (CursorPage), runs_runs_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/evals/${evalID}/runs`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -135462,28 +135616,32 @@ class runs_Runs extends resource_APIResource {
     /**
      * Delete an eval run.
      *
-     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
-     * 2026.
+     * The Evals API shut down on November 30, 2026.
      * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
      *
      * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     delete(runID, params, options) {
         const { eval_id } = params;
-        return this._client.delete(utils_path_path `/evals/${eval_id}/runs/${runID}`, runs_runs_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.delete(utils_path_path `/evals/${eval_id}/runs/${runID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Cancel an ongoing evaluation run.
      *
-     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
-     * 2026.
+     * The Evals API shut down on November 30, 2026.
      * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
      *
      * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     cancel(runID, params, options) {
         const { eval_id } = params;
-        return this._client.post(utils_path_path `/evals/${eval_id}/runs/${runID}/cancel`, runs_runs_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.post(utils_path_path `/evals/${eval_id}/runs/${runID}/cancel`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 runs_Runs.OutputItems = OutputItems;
@@ -135496,9 +135654,6 @@ runs_Runs.OutputItems = OutputItems;
 
 
 
-function evals_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Manage and run evals in the OpenAI platform.
  *
@@ -135517,14 +135672,13 @@ class Evals extends resource_APIResource {
      * We support several types of graders and datasources. For more information, see
      * the [Evals guide](https://developers.openai.com/api/docs/guides/evals).
      *
-     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
-     * 2026.
+     * The Evals API shut down on November 30, 2026.
      * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
      *
      * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     create(body, options) {
-        return this._client.post('/evals', evals_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/evals', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -135533,26 +135687,27 @@ class Evals extends resource_APIResource {
     /**
      * Get an evaluation by ID.
      *
-     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
-     * 2026.
+     * The Evals API shut down on November 30, 2026.
      * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
      *
      * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     retrieve(evalID, options) {
-        return this._client.get(utils_path_path `/evals/${evalID}`, evals_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/evals/${evalID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Update certain properties of an evaluation.
      *
-     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
-     * 2026.
+     * The Evals API shut down on November 30, 2026.
      * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
      *
      * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     update(evalID, body, options) {
-        return this._client.post(utils_path_path `/evals/${evalID}`, evals_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/evals/${evalID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -135565,7 +135720,7 @@ class Evals extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/evals', (CursorPage), evals_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/evals', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -135574,14 +135729,16 @@ class Evals extends resource_APIResource {
     /**
      * Delete an evaluation.
      *
-     * Deprecated. OpenAI scheduled the shutdown of the Evals API for November 30,
-     * 2026.
+     * The Evals API shut down on November 30, 2026.
      * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
      *
      * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     delete(evalID, options) {
-        return this._client.delete(utils_path_path `/evals/${evalID}`, evals_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.delete(utils_path_path `/evals/${evalID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 Evals.Runs = runs_Runs;
@@ -135624,9 +135781,6 @@ async function waitForFileProcessing(resource, id, pollInterval, maxWait) {
 
 
 
-function resources_files_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Files are used to upload documents that can be used with features like Assistants and Fine-tuning.
  */
@@ -135661,13 +135815,16 @@ class resources_files_Files extends resource_APIResource {
      * storage limits.
      */
     create(body, options) {
-        return this._client.post('/files', resources_files_resolveResourceRequestOptions(options, (options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
+        return this._client.post('/files', Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     /**
      * Returns information about a specific file.
      */
     retrieve(fileID, options) {
-        return this._client.get(utils_path_path `/files/${fileID}`, resources_files_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/files/${fileID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     list(query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'purpose'], options);
@@ -135676,7 +135833,7 @@ class resources_files_Files extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/files', (CursorPage), resources_files_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/files', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -135686,13 +135843,16 @@ class resources_files_Files extends resource_APIResource {
      * Delete a file and remove it from all vector stores.
      */
     delete(fileID, options) {
-        return this._client.delete(utils_path_path `/files/${fileID}`, resources_files_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.delete(utils_path_path `/files/${fileID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Returns a response containing the contents of the specified file.
      */
     content(fileID, options) {
-        return this._client.get(utils_path_path `/files/${fileID}/content`, resources_files_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/files/${fileID}/content`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ Accept: 'application/binary' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -135716,56 +135876,39 @@ class Methods extends resource_APIResource {
 ;// ./node_modules/openai/resources/fine-tuning/alpha/graders.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
-function graders_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Manage fine-tuning jobs to tailor a model to your specific training data.
  */
 class Graders extends resource_APIResource {
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * Run a grader.
      *
-     * @example
-     * ```ts
-     * const response = await client.fineTuning.alpha.graders.run({
-     *   grader: {
-     *     input: 'input',
-     *     name: 'name',
-     *     operation: 'eq',
-     *     reference: 'reference',
-     *     type: 'string_check',
-     *   },
-     *   model_sample: 'model_sample',
-     * });
-     * ```
+     * @deprecated
      */
     run(body, options) {
-        return this._client.post('/fine_tuning/alpha/graders/run', graders_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/fine_tuning/alpha/graders/run', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
         })));
     }
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * Validate a grader.
      *
-     * @example
-     * ```ts
-     * const response =
-     *   await client.fineTuning.alpha.graders.validate({
-     *     grader: {
-     *       input: 'input',
-     *       name: 'name',
-     *       operation: 'eq',
-     *       reference: 'reference',
-     *       type: 'string_check',
-     *     },
-     *   });
-     * ```
+     * @deprecated
      */
     validate(body, options) {
-        return this._client.post('/fine_tuning/alpha/graders/validate', graders_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/fine_tuning/alpha/graders/validate', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -135792,33 +135935,26 @@ Alpha.Graders = Graders;
 
 
 
-function permissions_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Manage fine-tuning jobs to tailor a model to your specific training data.
  */
 class permissions_Permissions extends resource_APIResource {
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * **NOTE:** Calling this endpoint requires an
      * [admin API key](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/admin_api_keys).
      *
      * This enables organization owners to share fine-tuned models with other projects
      * in their organization.
      *
-     * @example
-     * ```ts
-     * // Automatically fetches more pages as needed.
-     * for await (const permissionCreateResponse of client.fineTuning.checkpoints.permissions.create(
-     *   'ft:gpt-4.1-mini-2025-04-14:org:weather:B7R9VjQd',
-     *   { project_ids: ['string'] },
-     * )) {
-     *   // ...
-     * }
-     * ```
+     * @deprecated
      */
     create(fineTunedModelCheckpoint, body, options) {
-        return this._client.getAPIList(utils_path_path `/fine_tuning/checkpoints/${fineTunedModelCheckpoint}/permissions`, (pagination_Page), permissions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/fine_tuning/checkpoints/${fineTunedModelCheckpoint}/permissions`, (pagination_Page), Promise.resolve(options).then((options) => ({
             body,
             method: 'post',
             ...options,
@@ -135832,7 +135968,7 @@ class permissions_Permissions extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.get(utils_path_path `/fine_tuning/checkpoints/${fineTunedModelCheckpoint}/permissions`, permissions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/fine_tuning/checkpoints/${fineTunedModelCheckpoint}/permissions`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
@@ -135845,34 +135981,29 @@ class permissions_Permissions extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/fine_tuning/checkpoints/${fineTunedModelCheckpoint}/permissions`, (ConversationCursorPage), permissions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/fine_tuning/checkpoints/${fineTunedModelCheckpoint}/permissions`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
     }
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * **NOTE:** This endpoint requires an
      * [admin API key](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/admin_api_keys).
      *
      * Organization owners can use this endpoint to delete a permission for a
      * fine-tuned model checkpoint.
      *
-     * @example
-     * ```ts
-     * const permission =
-     *   await client.fineTuning.checkpoints.permissions.delete(
-     *     'cp_zc4Q7MP6XxulcVzj4MZdwsAB',
-     *     {
-     *       fine_tuned_model_checkpoint:
-     *         'ft:gpt-4.1-mini-2025-04-14:org:weather:B7R9VjQd',
-     *     },
-     *   );
-     * ```
+     * @deprecated
      */
     delete(permissionID, params, options) {
         const { fine_tuned_model_checkpoint } = params;
-        return this._client.delete(utils_path_path `/fine_tuning/checkpoints/${fine_tuned_model_checkpoint}/permissions/${permissionID}`, permissions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/fine_tuning/checkpoints/${fine_tuned_model_checkpoint}/permissions/${permissionID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
         })));
@@ -135898,9 +136029,6 @@ Checkpoints.Permissions = permissions_Permissions;
 
 
 
-function checkpoints_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Manage fine-tuning jobs to tailor a model to your specific training data.
  */
@@ -135912,7 +136040,7 @@ class checkpoints_Checkpoints extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/fine_tuning/jobs/${fineTuningJobID}/checkpoints`, (CursorPage), checkpoints_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/fine_tuning/jobs/${fineTuningJobID}/checkpoints`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -135928,9 +136056,6 @@ class checkpoints_Checkpoints extends resource_APIResource {
 
 
 
-function jobs_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Manage fine-tuning jobs to tailor a model to your specific training data.
  */
@@ -135940,6 +136065,11 @@ class Jobs extends resource_APIResource {
         this.checkpoints = new checkpoints_Checkpoints(this._client);
     }
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * Creates a fine-tuning job which begins the process of creating a new model from
      * a given dataset.
      *
@@ -135948,35 +136078,32 @@ class Jobs extends resource_APIResource {
      *
      * [Learn more about fine-tuning](https://developers.openai.com/api/docs/guides/model-optimization)
      *
-     * @example
-     * ```ts
-     * const fineTuningJob = await client.fineTuning.jobs.create({
-     *   model: 'gpt-4.1-mini-2025-04-14',
-     *   training_file: 'file-abc123',
-     * });
-     * ```
+     * @deprecated
      */
     create(body, options) {
-        return this._client.post('/fine_tuning/jobs', jobs_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/fine_tuning/jobs', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
         })));
     }
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * Get info about a fine-tuning job.
      *
      * [Learn more about fine-tuning](https://developers.openai.com/api/docs/guides/model-optimization)
      *
-     * @example
-     * ```ts
-     * const fineTuningJob = await client.fineTuning.jobs.retrieve(
-     *   'ft-AF1WoRqd3aJAHsqc9NY7iL8F',
-     * );
-     * ```
+     * @deprecated
      */
     retrieve(fineTuningJobID, options) {
-        return this._client.get(utils_path_path `/fine_tuning/jobs/${fineTuningJobID}`, jobs_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/fine_tuning/jobs/${fineTuningJobID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     list(query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'metadata'], options);
@@ -135985,24 +136112,27 @@ class Jobs extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/fine_tuning/jobs', (CursorPage), jobs_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/fine_tuning/jobs', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
         })));
     }
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * Immediately cancel a fine-tune job.
      *
-     * @example
-     * ```ts
-     * const fineTuningJob = await client.fineTuning.jobs.cancel(
-     *   'ft-AF1WoRqd3aJAHsqc9NY7iL8F',
-     * );
-     * ```
+     * @deprecated
      */
     cancel(fineTuningJobID, options) {
-        return this._client.post(utils_path_path `/fine_tuning/jobs/${fineTuningJobID}/cancel`, jobs_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.post(utils_path_path `/fine_tuning/jobs/${fineTuningJobID}/cancel`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     listEvents(fineTuningJobID, query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
@@ -136011,37 +136141,43 @@ class Jobs extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/fine_tuning/jobs/${fineTuningJobID}/events`, (CursorPage), jobs_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/fine_tuning/jobs/${fineTuningJobID}/events`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
         })));
     }
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * Pause a fine-tune job.
      *
-     * @example
-     * ```ts
-     * const fineTuningJob = await client.fineTuning.jobs.pause(
-     *   'ft-AF1WoRqd3aJAHsqc9NY7iL8F',
-     * );
-     * ```
+     * @deprecated
      */
     pause(fineTuningJobID, options) {
-        return this._client.post(utils_path_path `/fine_tuning/jobs/${fineTuningJobID}/pause`, jobs_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.post(utils_path_path `/fine_tuning/jobs/${fineTuningJobID}/pause`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * Resume a fine-tune job.
      *
-     * @example
-     * ```ts
-     * const fineTuningJob = await client.fineTuning.jobs.resume(
-     *   'ft-AF1WoRqd3aJAHsqc9NY7iL8F',
-     * );
-     * ```
+     * @deprecated
      */
     resume(fineTuningJobID, options) {
-        return this._client.post(utils_path_path `/fine_tuning/jobs/${fineTuningJobID}/resume`, jobs_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.post(utils_path_path `/fine_tuning/jobs/${fineTuningJobID}/resume`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 Jobs.Checkpoints = checkpoints_Checkpoints;
@@ -136094,9 +136230,6 @@ graders_Graders.GraderModels = GraderModels;
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function images_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 function images_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
@@ -136105,17 +136238,19 @@ function images_withBodyFinalization(options, finalization) {
  */
 class Images extends resource_APIResource {
     /**
-     * This endpoint is retired and no longer available. Use the image edits endpoint
-     * with a GPT Image model and a prompt to create a variation of an image. The
-     * request and response schemas below describe the legacy contract.
+     * Image variations retired on May 12, 2026. Requests return HTTP 410. Use
+     * [image edits](https://developers.openai.com/api/reference/resources/images/methods/edit)
+     * with `gpt-image-2.6-flare`, a source image and a prompt describing the
+     * variation. Decode `data[0].b64_json` to save the image. The schemas below
+     * describe the historical contract.
      *
      * @deprecated
      */
     createVariation(body, options) {
-        return this._client.post('/images/variations', images_resolveResourceRequestOptions(options, (options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
+        return this._client.post('/images/variations', Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     edit(body, options) {
-        return this._client.post('/images/edits', images_resolveResourceRequestOptions(options, (options) => uploads_multipartFormRequestOptions(images_withBodyFinalization(((requestOptions) => {
+        return this._client.post('/images/edits', Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions(images_withBodyFinalization(((requestOptions) => {
             const omitNulls = (value, paths) => {
                 if (value === null || typeof value !== 'object' || Array.isArray(value))
                     return value;
@@ -136147,7 +136282,7 @@ class Images extends resource_APIResource {
         }), { streamFromBody: true }), this._client)));
     }
     generate(body, options) {
-        return this._client.post('/images/generations', images_resolveResourceRequestOptions(options, (options) => images_withBodyFinalization({ body, ...options, stream: body.stream ?? false, __security: { bearerAuth: true } }, { streamFromBody: true })));
+        return this._client.post('/images/generations', Promise.resolve(options).then((options) => images_withBodyFinalization({ body, ...options, stream: body.stream ?? false, __security: { bearerAuth: true } }, { streamFromBody: true })));
     }
 }
 //# sourceMappingURL=images.mjs.map
@@ -136156,9 +136291,6 @@ class Images extends resource_APIResource {
 
 
 
-function live_sessions_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class live_sessions_Sessions extends resource_APIResource {
     /**
      * Accept an incoming SIP call. Supply session with type live, the model, and
@@ -136170,12 +136302,12 @@ class live_sessions_Sessions extends resource_APIResource {
      * @example
      * ```ts
      * await client.live.sessions.accept('session_id', {
-     *   session: { model: 'gpt-live-1.1', type: 'live' },
+     *   session: { model: 'gpt-live-1.2', type: 'live' },
      * });
      * ```
      */
     accept(sessionID, body, options) {
-        return this._client.post(utils_path_path `/live/sessions/${sessionID}/accept`, live_sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/live/sessions/${sessionID}/accept`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ Accept: '*/*' }, options?.headers]),
@@ -136195,7 +136327,7 @@ class live_sessions_Sessions extends resource_APIResource {
      * ```
      */
     downloadRecording(sessionID, options) {
-        return this._client.get(utils_path_path `/live/sessions/${sessionID}/content`, live_sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/live/sessions/${sessionID}/content`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ Accept: 'application/binary' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -136214,7 +136346,7 @@ class live_sessions_Sessions extends resource_APIResource {
      * ```
      */
     fork(sessionID, body, options) {
-        return this._client.post(utils_path_path `/live/sessions/${sessionID}/fork`, live_sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/live/sessions/${sessionID}/fork`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -136229,7 +136361,7 @@ class live_sessions_Sessions extends resource_APIResource {
      * ```
      */
     hangup(sessionID, options) {
-        return this._client.post(utils_path_path `/live/sessions/${sessionID}/hangup`, live_sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/live/sessions/${sessionID}/hangup`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -136247,7 +136379,7 @@ class live_sessions_Sessions extends resource_APIResource {
      * ```
      */
     refer(sessionID, body, options) {
-        return this._client.post(utils_path_path `/live/sessions/${sessionID}/refer`, live_sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/live/sessions/${sessionID}/refer`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ Accept: '*/*' }, options?.headers]),
@@ -136266,7 +136398,7 @@ class live_sessions_Sessions extends resource_APIResource {
      * ```
      */
     reject(sessionID, body, options) {
-        return this._client.post(utils_path_path `/live/sessions/${sessionID}/reject`, live_sessions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/live/sessions/${sessionID}/reject`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ Accept: '*/*' }, options?.headers]),
@@ -136296,9 +136428,6 @@ class Sideband extends resource_APIResource {
 
 
 
-function live_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class live_Live extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -136310,16 +136439,22 @@ class live_Live extends resource_APIResource {
      * Create a Live WebRTC session. Start with the
      * [Live prompting guide](https://developers.openai.com/api/docs/guides/live-prompting).
      *
+     * For video input on supported models, add a video track alongside audio on the
+     * same WebRTC peer connection before calling `createOffer()`. Keep H.264 enabled
+     * and pass the offer in `transport.sdp`. To start video later, negotiate a
+     * `sendonly` video transceiver in the initial offer and attach the track with
+     * `replaceTrack()`.
+     *
      * @example
      * ```ts
      * const live = await client.live.create({
-     *   session: { model: 'gpt-live-1.1' },
+     *   session: { model: 'gpt-live-1.2' },
      *   transport: { sdp: 'x', type: 'webrtc' },
      * });
      * ```
      */
     create(body, options) {
-        return this._client.post('/live/sessions', live_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/live/sessions', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -136335,9 +136470,6 @@ live_Live.Sessions = live_sessions_Sessions;
 
 
 
-function models_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * List and describe the various models available in the API.
  */
@@ -136347,30 +136479,36 @@ class resources_models_Models extends resource_APIResource {
      * the owner and permissioning.
      */
     retrieve(model, options) {
-        return this._client.get(utils_path_path `/models/${model}`, models_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/models/${model}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Lists the currently available models, and provides basic information about each
      * one such as the owner and availability.
      */
     list(options) {
-        return this._client.getAPIList('/models', (pagination_Page), models_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.getAPIList('/models', (pagination_Page), Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Delete a fine-tuned model. You must have the Owner role in your organization to
      * delete a model.
      */
     delete(model, options) {
-        return this._client.delete(utils_path_path `/models/${model}`, models_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.delete(utils_path_path `/models/${model}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 //# sourceMappingURL=models.mjs.map
 ;// ./node_modules/openai/resources/moderations.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
-function moderations_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Given text and/or image inputs, classifies if those inputs are potentially harmful.
  */
@@ -136381,7 +136519,7 @@ class Moderations extends resource_APIResource {
      * [moderation guide](https://developers.openai.com/api/docs/guides/moderation).
      */
     create(body, options) {
-        return this._client.post('/moderations', moderations_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/moderations', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -136444,23 +136582,38 @@ async function encodedMultipartFormRequestOptions(options, client, encodings, ra
 
 
 
-function calls_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Calls extends resource_APIResource {
     /**
      * Create a new Realtime API call over WebRTC and receive the SDP answer needed to
      * complete the peer connection.
      *
+     * The example uses manual turns for live transcription. After each turn, send
+     * `input_audio_buffer.commit` and then `response.create` to trigger a reply. For
+     * automatic replies, omit the optional input transcription and turn detection
+     * settings.
+     *
      * @example
      * ```ts
      * await client.realtime.calls.create({
-     *   sdp: 'sdp',
+     *   sdp: '<SDP offer from RTCPeerConnection.createOffer()>',
+     *   session: {
+     *     type: 'realtime',
+     *     model: 'gpt-realtime-2.1',
+     *     audio: {
+     *       input: {
+     *         transcription: {
+     *           model: 'gpt-live-transcribe',
+     *           languages: ['en'],
+     *         },
+     *         turn_detection: null,
+     *       },
+     *     },
+     *   },
      * });
      * ```
      */
     create(body, options) {
-        return this._client.post('/realtime/calls', calls_resolveResourceRequestOptions(options, (options) => encodedMultipartFormRequestOptions({
+        return this._client.post('/realtime/calls', Promise.resolve(options).then((options) => encodedMultipartFormRequestOptions({
             body,
             ...options,
             headers: headers_buildHeaders([{ Accept: 'application/sdp' }, options?.headers]),
@@ -136475,15 +136628,30 @@ class Calls extends resource_APIResource {
      * Accept an incoming SIP call and configure the realtime session that will handle
      * it.
      *
+     * The example uses manual turns for live transcription. Connect to the call over
+     * the sideband WebSocket. After each turn, send `input_audio_buffer.commit` and
+     * then `response.create` to trigger a reply. For automatic replies, omit the
+     * optional input transcription and turn detection settings.
+     *
      * @example
      * ```ts
      * await client.realtime.calls.accept('call_id', {
      *   type: 'realtime',
+     *   audio: {
+     *     input: {
+     *       transcription: {
+     *         model: 'gpt-live-transcribe',
+     *         languages: ['en'],
+     *       },
+     *       turn_detection: null,
+     *     },
+     *   },
+     *   model: 'gpt-realtime-2.1',
      * });
      * ```
      */
     accept(callID, body, options) {
-        return this._client.post(utils_path_path `/realtime/calls/${callID}/accept`, calls_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/realtime/calls/${callID}/accept`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ Accept: '*/*' }, options?.headers]),
@@ -136499,7 +136667,7 @@ class Calls extends resource_APIResource {
      * ```
      */
     hangup(callID, options) {
-        return this._client.post(utils_path_path `/realtime/calls/${callID}/hangup`, calls_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/realtime/calls/${callID}/hangup`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -136516,7 +136684,7 @@ class Calls extends resource_APIResource {
      * ```
      */
     refer(callID, body, options) {
-        return this._client.post(utils_path_path `/realtime/calls/${callID}/refer`, calls_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/realtime/calls/${callID}/refer`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ Accept: '*/*' }, options?.headers]),
@@ -136532,7 +136700,7 @@ class Calls extends resource_APIResource {
      * ```
      */
     reject(callID, body = {}, options) {
-        return this._client.post(utils_path_path `/realtime/calls/${callID}/reject`, calls_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/realtime/calls/${callID}/reject`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ Accept: '*/*' }, options?.headers]),
@@ -136544,9 +136712,6 @@ class Calls extends resource_APIResource {
 ;// ./node_modules/openai/resources/realtime/client-secrets.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
-function client_secrets_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class ClientSecrets extends resource_APIResource {
     /**
      * Create a Realtime client secret with an associated session configuration.
@@ -136565,14 +136730,33 @@ class ClientSecrets extends resource_APIResource {
      * Returns the created client secret and the effective session object. The client
      * secret is a string that looks like `ek_1234`.
      *
+     * The example uses manual turns for live transcription. After each turn, send
+     * `input_audio_buffer.commit` and then `response.create` to trigger a reply. For
+     * automatic replies, omit the optional input transcription and turn detection
+     * settings.
+     *
      * @example
      * ```ts
      * const clientSecret =
-     *   await client.realtime.clientSecrets.create();
+     *   await client.realtime.clientSecrets.create({
+     *     session: {
+     *       type: 'realtime',
+     *       model: 'gpt-realtime-2.1',
+     *       audio: {
+     *         input: {
+     *           transcription: {
+     *             model: 'gpt-live-transcribe',
+     *             languages: ['en'],
+     *           },
+     *           turn_detection: null,
+     *         },
+     *       },
+     *     },
+     *   });
      * ```
      */
     create(body, options) {
-        return this._client.post('/realtime/client_secrets', client_secrets_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/realtime/client_secrets', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -136583,9 +136767,6 @@ class ClientSecrets extends resource_APIResource {
 ;// ./node_modules/openai/resources/realtime/translations/client-secrets.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
-function translations_client_secrets_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class client_secrets_ClientSecrets extends resource_APIResource {
     /**
      * Create a Realtime translation client secret with an associated translation
@@ -136608,7 +136789,7 @@ class client_secrets_ClientSecrets extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/realtime/translations/client_secrets', translations_client_secrets_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/realtime/translations/client_secrets', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -136656,9 +136837,6 @@ realtime_Realtime.Translations = translations_Translations;
 
 
 
-function responses_input_items_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Create and manage model responses.
  */
@@ -136670,7 +136848,7 @@ class input_items_InputItems extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/responses/${responseID}/input_items`, (CursorPage), responses_input_items_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/responses/${responseID}/input_items`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -136681,9 +136859,6 @@ class input_items_InputItems extends resource_APIResource {
 ;// ./node_modules/openai/resources/responses/input-tokens.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
-function responses_input_tokens_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Create and manage model responses.
  */
@@ -136700,7 +136875,7 @@ class input_tokens_InputTokens extends resource_APIResource {
      * ```
      */
     count(body = {}, options) {
-        return this._client.post('/responses/input_tokens', responses_input_tokens_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/responses/input_tokens', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -138220,7 +138395,7 @@ function accumulateResponseWithContext(event, snapshot, context, rejectInvalidSh
 }
 //# sourceMappingURL=response-accumulator.mjs.map
 ;// ./node_modules/openai/lib/responses/ResponseStream.mjs
-var _ResponseStream_instances, _ResponseStream_params, _ResponseStream_currentResponseSnapshot, _ResponseStream_finalResponse, _ResponseStream_accumulatorContext, _ResponseStream_outputPositions, _ResponseStream_wireByIdentity, _ResponseStream_interimOrderDirty, _ResponseStream_completedOutput, _ResponseStream_unfinishedOutput, _ResponseStream_beginRequest, _ResponseStream_prepareEvent, _ResponseStream_prepareOutputEvent, _ResponseStream_outputAtWireIndex, _ResponseStream_assertComplete, _ResponseStream_recordOutput, _ResponseStream_reorderInterimOutput, _ResponseStream_updateInterimResponse, _ResponseStream_addEvent, _ResponseStream_endRequest;
+var _ResponseStream_instances, _ResponseStream_params, _ResponseStream_currentResponseSnapshot, _ResponseStream_finalResponse, _ResponseStream_accumulatorContext, _ResponseStream_outputPositions, _ResponseStream_wireByIdentity, _ResponseStream_interimOrderDirty, _ResponseStream_completedOutput, _ResponseStream_unfinishedOutput, _ResponseStream_beginRequest, _ResponseStream_flushOutputText, _ResponseStream_prepareEvent, _ResponseStream_prepareOutputEvent, _ResponseStream_outputAtWireIndex, _ResponseStream_assertComplete, _ResponseStream_recordOutput, _ResponseStream_reorderInterimOutput, _ResponseStream_updateInterimResponse, _ResponseStream_addEvent, _ResponseStream_endRequest;
 
 
 
@@ -138231,6 +138406,16 @@ var _ResponseStream_instances, _ResponseStream_params, _ResponseStream_currentRe
 
 
 
+
+const emit = EventStream.prototype._emit;
+const iterate = streaming_Stream.prototype[Symbol.asyncIterator];
+// Reading a custom iterator getter here would invoke it twice.
+function isJSONStream(stream) {
+    return (jsonStreams.has(stream) &&
+        !values_hasOwn(stream, Symbol.asyncIterator) &&
+        Object.getPrototypeOf(stream) === streaming_Stream.prototype &&
+        Object.getOwnPropertyDescriptor(streaming_Stream.prototype, Symbol.asyncIterator)?.value === iterate);
+}
 // Require every generated native event field here. Unknown hidden transport members remain private.
 const nativeEventFields = {
     annotation: true,
@@ -138343,8 +138528,9 @@ class ResponseStream extends EventStream {
             }
         }
         this._connected();
+        const json = isJSONStream(stream);
         for await (const event of stream) {
-            __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_addEvent).call(this, event, starting_after);
+            __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_addEvent).call(this, event, starting_after, json);
         }
         if (stream.controller.signal?.aborted) {
             throw this._userAbortError();
@@ -138356,8 +138542,9 @@ class ResponseStream extends EventStream {
         __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_beginRequest).call(this);
         this._connected();
         const stream = streaming_Stream.fromReadableStream(readableStream, this.controller);
+        const json = isJSONStream(stream);
         for await (const event of stream) {
-            __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_addEvent).call(this, event, null);
+            __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_addEvent).call(this, event, null, json);
         }
         if (stream.controller.signal?.aborted) {
             throw this._userAbortError();
@@ -138376,13 +138563,25 @@ class ResponseStream extends EventStream {
         __classPrivateFieldSet(this, _ResponseStream_interimOrderDirty, false, "f");
         __classPrivateFieldGet(this, _ResponseStream_completedOutput, "f").clear();
         __classPrivateFieldGet(this, _ResponseStream_unfinishedOutput, "f").clear();
+    }, _ResponseStream_flushOutputText = function _ResponseStream_flushOutputText() {
+        const context = __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f");
+        if (context.deferOutputText && __classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f")) {
+            context.deferOutputText = false;
+            // Even an empty delta makes the message content authoritative.
+            ensureCanonicalOutputText(context, __classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f"));
+            context.outputTextDirty = false;
+        }
     }, _ResponseStream_prepareEvent = function _ResponseStream_prepareEvent(event) {
+        const terminal = event.type === 'response.completed' ||
+            event.type === 'response.failed' ||
+            event.type === 'response.incomplete';
         if (event.type === 'response.created' ||
             event.type === 'response.queued' ||
             event.type === 'response.in_progress' ||
-            event.type === 'response.completed' ||
-            event.type === 'response.failed' ||
-            event.type === 'response.incomplete') {
+            terminal) {
+            if (terminal) {
+                __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_flushOutputText).call(this);
+            }
             if (!values_hasOwn(event, 'response')) {
                 throw new OpenAIError('Lifecycle events require their own response field.');
             }
@@ -138412,9 +138611,7 @@ class ResponseStream extends EventStream {
                     output = [];
                 }
                 response = { ...response, output };
-                if (event.type === 'response.completed' ||
-                    event.type === 'response.failed' ||
-                    event.type === 'response.incomplete') {
+                if (terminal) {
                     addOutputText(response);
                 }
             }
@@ -138553,11 +138750,16 @@ class ResponseStream extends EventStream {
         // oxlint-disable-next-line unicorn/no-array-sort -- Sort the fresh map entries; the source supports ES2020.
         ordered.sort(([left], [right]) => left - right);
         if (ordered.some(([, oldPosition], newPosition) => oldPosition !== newPosition)) {
-            const derivedText = __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").canonicalSnapshot === response;
+            const previous = __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f");
             response.output = ordered.map(([, oldPosition]) => response.output[oldPosition]);
             __classPrivateFieldSet(this, _ResponseStream_outputPositions, new Map(ordered.map(([wireIndex], newPosition) => [wireIndex, newPosition])), "f");
             __classPrivateFieldSet(this, _ResponseStream_accumulatorContext, createResponseContext(), "f");
-            if (derivedText) {
+            if (previous.deferOutputText) {
+                // The old offsets are invalid, but the pending text still belongs to this snapshot.
+                __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").deferOutputText = true;
+                __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").outputTextDirty = previous.outputTextDirty ?? false;
+            }
+            else if (previous.canonicalSnapshot === response) {
                 ensureCanonicalOutputText(__classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f"), response);
             }
         }
@@ -138576,14 +138778,15 @@ class ResponseStream extends EventStream {
                 const wire = __classPrivateFieldGet(this, _ResponseStream_wireByIdentity, "f").get(outputIdentity(item));
                 const position = wire === undefined ? undefined : __classPrivateFieldGet(this, _ResponseStream_outputPositions, "f").get(wire);
                 if (wire === undefined || position === undefined) {
+                    __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_flushOutputText).call(this);
                     return false;
                 }
                 replacements.push({ wire, position, item });
             }
-            const updateText = suppliedText == null;
+            // A deferred aggregate will be rebuilt from the updated items. Avoid
+            // scanning retained text or maintaining offsets that will be discarded.
+            const updateText = suppliedText == null && !__classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").deferOutputText;
             if (!updateText) {
-                // Explicit interim text replaces the full aggregate after any required
-                // reorder; deriving text from retained messages here would be discarded.
                 __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").canonicalSnapshot = undefined;
             }
             for (const { wire, position, item } of replacements) {
@@ -138601,6 +138804,9 @@ class ResponseStream extends EventStream {
             outputText = snapshot.output_text;
         }
         else {
+            // Supplied text, including an empty string, supersedes pending deltas.
+            __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").deferOutputText = false;
+            __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").outputTextDirty = false;
             __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").canonicalSnapshot = undefined;
         }
         for (const key of Object.keys(snapshot)) {
@@ -138610,7 +138816,7 @@ class ResponseStream extends EventStream {
         }
         Object.defineProperties(snapshot, Object.getOwnPropertyDescriptors({ ...incoming, output, output_text: outputText }));
         return true;
-    }, _ResponseStream_addEvent = function _ResponseStream_addEvent(event, starting_after) {
+    }, _ResponseStream_addEvent = function _ResponseStream_addEvent(event, starting_after, json) {
         if (this.ended) {
             return;
         }
@@ -138632,6 +138838,9 @@ class ResponseStream extends EventStream {
         let outputPosition;
         const response = accumulateResponseWithContext(event, __classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f"), __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f"), true, (sanitizedEvent) => {
             dispatchEvent = sanitizedEvent;
+            if (sanitizedEvent.type === 'response.output_text.delta') {
+                __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").deferOutputText = true;
+            }
             const prepared = __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_prepareEvent).call(this, sanitizedEvent);
             if (prepared) {
                 if (values_hasOwn(prepared, 'output_index') && 'output_index' in prepared) {
@@ -138665,18 +138874,25 @@ class ResponseStream extends EventStream {
             return;
         }
         const wireSnapshot = { ...dispatchEvent };
-        for (const key of Object.keys(nativeEventFields)) {
-            const descriptor = Object.getOwnPropertyDescriptor(dispatchEvent, key);
-            if (descriptor && !descriptor.enumerable) {
-                Object.defineProperty(wireSnapshot, key, {
-                    // oxlint-disable-next-line anti-slop/no-reflect-get -- Read accepted non-enumerable fields from the sanitized Proxy, never the original transport.
-                    value: Reflect.get(dispatchEvent, key, dispatchEvent),
-                    enumerable: true,
-                });
+        // Custom streams can have non-enumerable fields, getters and uncloneable
+        // data. Preserve their snapshot and error behavior even without listeners.
+        if (!json) {
+            for (const key of Object.keys(nativeEventFields)) {
+                const descriptor = Object.getOwnPropertyDescriptor(dispatchEvent, key);
+                if (descriptor && !descriptor.enumerable) {
+                    Object.defineProperty(wireSnapshot, key, {
+                        // oxlint-disable-next-line anti-slop/no-reflect-get -- Read accepted non-enumerable fields from the sanitized Proxy, never the original transport.
+                        value: Reflect.get(dispatchEvent, key, dispatchEvent),
+                        enumerable: true,
+                    });
+                }
             }
         }
-        const eventSnapshot = structuredClone(wireSnapshot);
-        maybeEmit('event', eventSnapshot);
+        const observed = (name) => !json || this._emit !== emit || this._hasListeners(name);
+        const eventSnapshot = observed('event') ? structuredClone(wireSnapshot) : undefined;
+        if (eventSnapshot) {
+            maybeEmit('event', eventSnapshot);
+        }
         switch (wireSnapshot.type) {
             case 'response.output_text.delta': {
                 const output = response.output[outputPosition ?? wireSnapshot.output_index];
@@ -138691,10 +138907,13 @@ class ResponseStream extends EventStream {
                     if (content.type !== 'output_text') {
                         throw new OpenAIError(`expected content to be 'output_text', got ${content.type}`);
                     }
-                    maybeEmit('response.output_text.delta', {
-                        ...structuredClone(wireSnapshot),
-                        snapshot: content.text,
-                    });
+                    // A generic listener can register or remove a typed listener synchronously.
+                    if (observed(wireSnapshot.type)) {
+                        maybeEmit('response.output_text.delta', {
+                            ...structuredClone(wireSnapshot),
+                            snapshot: content.text,
+                        });
+                    }
                 }
                 break;
             }
@@ -138703,7 +138922,7 @@ class ResponseStream extends EventStream {
                 if (!output) {
                     throw new OpenAIError(`missing output at index ${wireSnapshot.output_index}`);
                 }
-                if (output.type === 'function_call') {
+                if (output.type === 'function_call' && observed(wireSnapshot.type)) {
                     maybeEmit('response.function_call_arguments.delta', {
                         ...structuredClone(wireSnapshot),
                         snapshot: output.arguments,
@@ -138712,7 +138931,9 @@ class ResponseStream extends EventStream {
                 break;
             }
             default: {
-                maybeEmit(wireSnapshot.type, eventSnapshot);
+                if (eventSnapshot || observed(wireSnapshot.type)) {
+                    maybeEmit(wireSnapshot.type, eventSnapshot ?? structuredClone(wireSnapshot));
+                }
                 break;
             }
         }
@@ -138724,6 +138945,7 @@ class ResponseStream extends EventStream {
         if (!snapshot) {
             throw new OpenAIError(`request ended without sending any events`);
         }
+        __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_flushOutputText).call(this);
         __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_reorderInterimOutput).call(this, snapshot);
         __classPrivateFieldSet(this, _ResponseStream_currentResponseSnapshot, undefined, "f");
         __classPrivateFieldSet(this, _ResponseStream_accumulatorContext, createResponseContext(), "f");
@@ -138788,9 +139010,6 @@ function finalizeResponse(snapshot, params, format) {
 
 
 
-function responses_responses_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 function responses_responses_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
@@ -138804,7 +139023,7 @@ class responses_Responses extends resource_APIResource {
         this.inputTokens = new input_tokens_InputTokens(this._client);
     }
     create(body, options) {
-        return this._client.post('/responses', responses_responses_resolveResourceRequestOptions(options, (options) => responses_responses_withBodyFinalization({ body, ...options, stream: body.stream ?? false, __security: { bearerAuth: true } }, { streamFromBody: true })))._thenUnwrap((rsp) => {
+        return this._client.post('/responses', Promise.resolve(options).then((options) => responses_responses_withBodyFinalization({ body, ...options, stream: body.stream ?? false, __security: { bearerAuth: true } }, { streamFromBody: true })))._thenUnwrap((rsp) => {
             if ('object' in rsp && rsp.object === 'response') {
                 addOutputText(rsp);
             }
@@ -138818,7 +139037,7 @@ class responses_Responses extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.get(utils_path_path `/responses/${responseID}`, responses_responses_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/responses/${responseID}`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             stream: query?.stream ?? false,
@@ -138841,7 +139060,7 @@ class responses_Responses extends resource_APIResource {
      * ```
      */
     delete(responseID, options) {
-        return this._client.delete(utils_path_path `/responses/${responseID}`, responses_responses_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/responses/${responseID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -138860,7 +139079,10 @@ class responses_Responses extends resource_APIResource {
      * ```
      */
     cancel(responseID, options) {
-        return this._client.post(utils_path_path `/responses/${responseID}/cancel`, responses_responses_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.post(utils_path_path `/responses/${responseID}/cancel`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Compact a conversation. Returns a compacted response object.
@@ -138878,7 +139100,7 @@ class responses_Responses extends resource_APIResource {
      * ```
      */
     compact(body, options) {
-        return this._client.post('/responses/compact', responses_responses_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/responses/compact', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -138903,15 +139125,15 @@ responses_Responses.InputTokens = input_tokens_InputTokens;
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function safety_alerts_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class safety_alerts_Alerts extends resource_APIResource {
     /**
      * Get a safety alert belonging to the authenticated API project.
      */
     retrieve(id, options) {
-        return this._client.get(utils_path_path `/safety/alerts/${id}`, safety_alerts_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/safety/alerts/${id}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 //# sourceMappingURL=alerts.mjs.map
@@ -138919,15 +139141,15 @@ class safety_alerts_Alerts extends resource_APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
 
-function cases_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class Cases extends resource_APIResource {
     /**
      * Get a safety case by ID.
      */
     retrieve(id, options) {
-        return this._client.get(utils_path_path `/safety/cases/${id}`, cases_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/safety/cases/${id}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 //# sourceMappingURL=cases.mjs.map
@@ -138953,15 +139175,12 @@ Safety.Alerts = safety_alerts_Alerts;
 
 
 
-function skills_content_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class content_Content extends resource_APIResource {
     /**
      * Download a skill zip bundle by its ID.
      */
     retrieve(skillID, options) {
-        return this._client.get(utils_path_path `/skills/${skillID}/content`, skills_content_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/skills/${skillID}/content`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ Accept: 'application/binary' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -138975,16 +139194,13 @@ class content_Content extends resource_APIResource {
 
 
 
-function versions_content_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class versions_content_Content extends resource_APIResource {
     /**
      * Download a skill version zip bundle.
      */
     retrieve(version, params, options) {
         const { skill_id } = params;
-        return this._client.get(utils_path_path `/skills/${skill_id}/versions/${version}/content`, versions_content_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/skills/${skill_id}/versions/${version}/content`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ Accept: 'application/binary' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -139002,9 +139218,6 @@ class versions_content_Content extends resource_APIResource {
 
 
 
-function versions_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 function versions_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
@@ -139024,7 +139237,10 @@ class versions_versions_Versions extends resource_APIResource {
      */
     retrieve(version, params, options) {
         const { skill_id } = params;
-        return this._client.get(utils_path_path `/skills/${skill_id}/versions/${version}`, versions_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/skills/${skill_id}/versions/${version}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     list(skillID, query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
@@ -139033,7 +139249,7 @@ class versions_versions_Versions extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/skills/${skillID}/versions`, (CursorPage), versions_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/skills/${skillID}/versions`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -139044,7 +139260,10 @@ class versions_versions_Versions extends resource_APIResource {
      */
     delete(version, params, options) {
         const { skill_id } = params;
-        return this._client.delete(utils_path_path `/skills/${skill_id}/versions/${version}`, versions_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.delete(utils_path_path `/skills/${skill_id}/versions/${version}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 versions_versions_Versions.Content = versions_content_Content;
@@ -139060,9 +139279,6 @@ versions_versions_Versions.Content = versions_content_Content;
 
 
 
-function skills_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 function skills_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
@@ -139082,13 +139298,16 @@ class resources_skills_skills_Skills extends resource_APIResource {
      * Get a skill by its ID.
      */
     retrieve(skillID, options) {
-        return this._client.get(utils_path_path `/skills/${skillID}`, skills_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/skills/${skillID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Update the default version pointer for a skill.
      */
     update(skillID, body, options) {
-        return this._client.post(utils_path_path `/skills/${skillID}`, skills_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/skills/${skillID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -139101,7 +139320,7 @@ class resources_skills_skills_Skills extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/skills', (CursorPage), skills_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/skills', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -139111,7 +139330,10 @@ class resources_skills_skills_Skills extends resource_APIResource {
      * Delete a skill by its ID.
      */
     delete(skillID, options) {
-        return this._client.delete(utils_path_path `/skills/${skillID}`, skills_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.delete(utils_path_path `/skills/${skillID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 resources_skills_skills_Skills.Content = content_Content;
@@ -139122,9 +139344,6 @@ resources_skills_skills_Skills.Versions = versions_versions_Versions;
 
 
 
-function parts_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Use Uploads to upload large files in multiple parts.
  */
@@ -139144,7 +139363,7 @@ class Parts extends resource_APIResource {
      * [complete the Upload](https://developers.openai.com/api/reference/resources/uploads/methods/complete).
      */
     create(uploadID, body, options) {
-        return this._client.post(utils_path_path `/uploads/${uploadID}/parts`, parts_resolveResourceRequestOptions(options, (options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
+        return this._client.post(utils_path_path `/uploads/${uploadID}/parts`, Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
 }
 //# sourceMappingURL=parts.mjs.map
@@ -139154,9 +139373,6 @@ class Parts extends resource_APIResource {
 
 
 
-function uploads_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 /**
  * Use Uploads to upload large files in multiple parts.
  */
@@ -139189,7 +139405,7 @@ class Uploads extends resource_APIResource {
      * Returns the Upload object with status `pending`.
      */
     create(body, options) {
-        return this._client.post('/uploads', uploads_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/uploads', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -139201,7 +139417,10 @@ class Uploads extends resource_APIResource {
      * Returns the Upload object with status `cancelled`.
      */
     cancel(uploadID, options) {
-        return this._client.post(utils_path_path `/uploads/${uploadID}/cancel`, uploads_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.post(utils_path_path `/uploads/${uploadID}/cancel`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Completes the
@@ -139221,7 +139440,7 @@ class Uploads extends resource_APIResource {
      * object.
      */
     complete(uploadID, body, options) {
-        return this._client.post(utils_path_path `/uploads/${uploadID}/complete`, uploads_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/uploads/${uploadID}/complete`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -139324,15 +139543,12 @@ async function uploadAndPollVectorStoreFileBatch(resource, client, vectorStoreId
 
 
 
-function file_batches_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class FileBatches extends resource_APIResource {
     /**
      * Create a vector store file batch.
      */
     create(vectorStoreID, body, options) {
-        return this._client.post(utils_path_path `/vector_stores/${vectorStoreID}/file_batches`, file_batches_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/vector_stores/${vectorStoreID}/file_batches`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -139344,7 +139560,7 @@ class FileBatches extends resource_APIResource {
      */
     retrieve(batchID, params, options) {
         const { vector_store_id } = params;
-        return this._client.get(utils_path_path `/vector_stores/${vector_store_id}/file_batches/${batchID}`, file_batches_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/vector_stores/${vector_store_id}/file_batches/${batchID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -139356,7 +139572,7 @@ class FileBatches extends resource_APIResource {
      */
     cancel(batchID, params, options) {
         const { vector_store_id } = params;
-        return this._client.post(utils_path_path `/vector_stores/${vector_store_id}/file_batches/${batchID}/cancel`, file_batches_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/vector_stores/${vector_store_id}/file_batches/${batchID}/cancel`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -139374,7 +139590,7 @@ class FileBatches extends resource_APIResource {
      */
     listFiles(batchID, params, options) {
         const { vector_store_id, ...query } = params;
-        return this._client.getAPIList(utils_path_path `/vector_stores/${vector_store_id}/file_batches/${batchID}/files`, (CursorPage), file_batches_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/vector_stores/${vector_store_id}/file_batches/${batchID}/files`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -139408,9 +139624,6 @@ class FileBatches extends resource_APIResource {
 
 
 
-function vector_stores_files_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class vector_stores_files_Files extends resource_APIResource {
     /**
      * Create a vector store file by attaching a
@@ -139418,7 +139631,7 @@ class vector_stores_files_Files extends resource_APIResource {
      * [vector store](https://developers.openai.com/api/reference/resources/vector_stores).
      */
     create(vectorStoreID, body, options) {
-        return this._client.post(utils_path_path `/vector_stores/${vectorStoreID}/files`, vector_stores_files_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/vector_stores/${vectorStoreID}/files`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -139430,7 +139643,7 @@ class vector_stores_files_Files extends resource_APIResource {
      */
     retrieve(fileID, params, options) {
         const { vector_store_id } = params;
-        return this._client.get(utils_path_path `/vector_stores/${vector_store_id}/files/${fileID}`, vector_stores_files_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/vector_stores/${vector_store_id}/files/${fileID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -139441,7 +139654,7 @@ class vector_stores_files_Files extends resource_APIResource {
      */
     update(fileID, params, options) {
         const { vector_store_id, ...body } = params;
-        return this._client.post(utils_path_path `/vector_stores/${vector_store_id}/files/${fileID}`, vector_stores_files_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/vector_stores/${vector_store_id}/files/${fileID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -139455,7 +139668,7 @@ class vector_stores_files_Files extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList(utils_path_path `/vector_stores/${vectorStoreID}/files`, (CursorPage), vector_stores_files_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/vector_stores/${vectorStoreID}/files`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -139470,7 +139683,7 @@ class vector_stores_files_Files extends resource_APIResource {
      */
     delete(fileID, params, options) {
         const { vector_store_id } = params;
-        return this._client.delete(utils_path_path `/vector_stores/${vector_store_id}/files/${fileID}`, vector_stores_files_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/vector_stores/${vector_store_id}/files/${fileID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -139514,7 +139727,7 @@ class vector_stores_files_Files extends resource_APIResource {
      */
     content(fileID, params, options) {
         const { vector_store_id } = params;
-        return this._client.getAPIList(utils_path_path `/vector_stores/${vector_store_id}/files/${fileID}/content`, (pagination_Page), vector_stores_files_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/vector_stores/${vector_store_id}/files/${fileID}/content`, (pagination_Page), Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -139533,9 +139746,6 @@ class vector_stores_files_Files extends resource_APIResource {
 
 
 
-function vector_stores_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 class VectorStores extends resource_APIResource {
     constructor() {
         super(...arguments);
@@ -139546,7 +139756,7 @@ class VectorStores extends resource_APIResource {
      * Create a vector store.
      */
     create(body, options) {
-        return this._client.post('/vector_stores', vector_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/vector_stores', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -139557,7 +139767,7 @@ class VectorStores extends resource_APIResource {
      * Retrieves a vector store.
      */
     retrieve(vectorStoreID, options) {
-        return this._client.get(utils_path_path `/vector_stores/${vectorStoreID}`, vector_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/vector_stores/${vectorStoreID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -139567,7 +139777,7 @@ class VectorStores extends resource_APIResource {
      * Modifies a vector store.
      */
     update(vectorStoreID, body, options) {
-        return this._client.post(utils_path_path `/vector_stores/${vectorStoreID}`, vector_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/vector_stores/${vectorStoreID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -139581,7 +139791,7 @@ class VectorStores extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/vector_stores', (CursorPage), vector_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/vector_stores', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
@@ -139592,7 +139802,7 @@ class VectorStores extends resource_APIResource {
      * Delete a vector store.
      */
     delete(vectorStoreID, options) {
-        return this._client.delete(utils_path_path `/vector_stores/${vectorStoreID}`, vector_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.delete(utils_path_path `/vector_stores/${vectorStoreID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: headers_buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
@@ -139603,7 +139813,7 @@ class VectorStores extends resource_APIResource {
      * filter.
      */
     search(vectorStoreID, body, options) {
-        return this._client.getAPIList(utils_path_path `/vector_stores/${vectorStoreID}/search`, (pagination_Page), vector_stores_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList(utils_path_path `/vector_stores/${vectorStoreID}/search`, (pagination_Page), Promise.resolve(options).then((options) => ({
             body,
             method: 'post',
             ...options,
@@ -139623,9 +139833,6 @@ VectorStores.FileBatches = FileBatches;
 
 
 
-function videos_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
 function videos_withBodyFinalization(options, finalization) {
     return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
@@ -139639,7 +139846,7 @@ class Videos extends resource_APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     create(body, options) {
-        return this._client.post('/videos', videos_resolveResourceRequestOptions(options, (options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
+        return this._client.post('/videos', Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     /**
      * Fetch the latest metadata for a generated video.
@@ -139647,7 +139854,10 @@ class Videos extends resource_APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     retrieve(videoID, options) {
-        return this._client.get(utils_path_path `/videos/${videoID}`, videos_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/videos/${videoID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     list(query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
@@ -139656,7 +139866,7 @@ class Videos extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/videos', (ConversationCursorPage), videos_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/videos', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -139668,7 +139878,10 @@ class Videos extends resource_APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     delete(videoID, options) {
-        return this._client.delete(utils_path_path `/videos/${videoID}`, videos_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.delete(utils_path_path `/videos/${videoID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Create a character from an uploaded video.
@@ -139676,7 +139889,7 @@ class Videos extends resource_APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     createCharacter(body, options) {
-        return this._client.post('/videos/characters', videos_resolveResourceRequestOptions(options, (options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
+        return this._client.post('/videos/characters', Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     downloadContent(videoID, query = {}, options) {
         const normalizedOptions = normalizeRequestOptionsForQuery(query, ['variant'], options);
@@ -139685,7 +139898,7 @@ class Videos extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.get(utils_path_path `/videos/${videoID}/content`, videos_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.get(utils_path_path `/videos/${videoID}/content`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: headers_buildHeaders([{ Accept: 'application/binary' }, options?.headers]),
@@ -139700,7 +139913,7 @@ class Videos extends resource_APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     edit(body, options) {
-        return this._client.post('/videos/edits', videos_resolveResourceRequestOptions(options, (options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
+        return this._client.post('/videos/edits', Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     /**
      * Create an extension of a completed video.
@@ -139708,7 +139921,7 @@ class Videos extends resource_APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     extend(body, options) {
-        return this._client.post('/videos/extensions', videos_resolveResourceRequestOptions(options, (options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
+        return this._client.post('/videos/extensions', Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     /**
      * Fetch a character.
@@ -139716,7 +139929,10 @@ class Videos extends resource_APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     getCharacter(characterID, options) {
-        return this._client.get(utils_path_path `/videos/characters/${characterID}`, videos_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/videos/characters/${characterID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Create a remix of a completed video using a refreshed prompt.
@@ -139724,17 +139940,14 @@ class Videos extends resource_APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     remix(videoID, body, options) {
-        return this._client.post(utils_path_path `/videos/${videoID}/remix`, videos_resolveResourceRequestOptions(options, (options) => uploads_maybeMultipartFormRequestOptions(videos_withBodyFinalization({ body, ...options, __security: { bearerAuth: true } }, { finalizeMultipart: true }), this._client)));
+        return this._client.post(utils_path_path `/videos/${videoID}/remix`, Promise.resolve(options).then((options) => uploads_maybeMultipartFormRequestOptions(videos_withBodyFinalization({ body, ...options, __security: { bearerAuth: true } }, { finalizeMultipart: true }), this._client)));
     }
 }
 //# sourceMappingURL=videos.mjs.map
 ;// ./node_modules/openai/resources/webhooks/event-types.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
-function event_types_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
-class EventTypes extends resource_APIResource {
+class event_types_EventTypes extends resource_APIResource {
     /**
      * Returns webhook event types visible to the authenticated project.
      *
@@ -139745,7 +139958,10 @@ class EventTypes extends resource_APIResource {
      * ```
      */
     list(options) {
-        return this._client.get('/webhook_event_types', event_types_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get('/webhook_event_types', Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 //# sourceMappingURL=event-types.mjs.map
@@ -139883,14 +140099,11 @@ var _Webhooks_instances, _Webhooks_validateSecret, _Webhooks_getRequiredHeader;
 
 
 
-function webhooks_resolveResourceRequestOptions(options, buildOptions) {
-    return Promise.resolve(options).then(buildOptions);
-}
-class webhooks_webhooks_Webhooks extends resource_APIResource {
+class resources_webhooks_webhooks_Webhooks extends resource_APIResource {
     constructor() {
         super(...arguments);
         _Webhooks_instances.add(this);
-        this.eventTypes = new EventTypes(this._client);
+        this.eventTypes = new event_types_EventTypes(this._client);
     }
     /**
      * Creates a webhook endpoint for the authenticated project.
@@ -139906,7 +140119,7 @@ class webhooks_webhooks_Webhooks extends resource_APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/webhook_endpoints', webhooks_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post('/webhook_endpoints', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -139923,7 +140136,10 @@ class webhooks_webhooks_Webhooks extends resource_APIResource {
      * ```
      */
     retrieve(webhookEndpointID, options) {
-        return this._client.get(utils_path_path `/webhook_endpoints/${webhookEndpointID}`, webhooks_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.get(utils_path_path `/webhook_endpoints/${webhookEndpointID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Updates a webhook endpoint for the authenticated project.
@@ -139934,7 +140150,7 @@ class webhooks_webhooks_Webhooks extends resource_APIResource {
      * ```
      */
     update(webhookEndpointID, body = {}, options) {
-        return this._client.post(utils_path_path `/webhook_endpoints/${webhookEndpointID}`, webhooks_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/webhook_endpoints/${webhookEndpointID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -139947,7 +140163,7 @@ class webhooks_webhooks_Webhooks extends resource_APIResource {
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/webhook_endpoints', (CursorPage), webhooks_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.getAPIList('/webhook_endpoints', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
@@ -139964,7 +140180,10 @@ class webhooks_webhooks_Webhooks extends resource_APIResource {
      * ```
      */
     delete(webhookEndpointID, options) {
-        return this._client.delete(utils_path_path `/webhook_endpoints/${webhookEndpointID}`, webhooks_resolveResourceRequestOptions(options, (options) => ({ ...options, __security: { bearerAuth: true } })));
+        return this._client.delete(utils_path_path `/webhook_endpoints/${webhookEndpointID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Rotates the signing secret for a webhook endpoint in the authenticated project.
@@ -139976,7 +140195,7 @@ class webhooks_webhooks_Webhooks extends resource_APIResource {
      * ```
      */
     rotateSecret(webhookEndpointID, body = {}, options) {
-        return this._client.post(utils_path_path `/webhook_endpoints/${webhookEndpointID}/rotate_secret`, webhooks_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/webhook_endpoints/${webhookEndpointID}/rotate_secret`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -139994,7 +140213,7 @@ class webhooks_webhooks_Webhooks extends resource_APIResource {
      * ```
      */
     test(webhookEndpointID, body, options) {
-        return this._client.post(utils_path_path `/webhook_endpoints/${webhookEndpointID}/test`, webhooks_resolveResourceRequestOptions(options, (options) => ({
+        return this._client.post(utils_path_path `/webhook_endpoints/${webhookEndpointID}/test`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
@@ -140048,7 +140267,7 @@ _Webhooks_instances = new WeakSet(), _Webhooks_validateSecret = function _Webhoo
     }
     return value;
 };
-webhooks_webhooks_Webhooks.EventTypes = EventTypes;
+resources_webhooks_webhooks_Webhooks.EventTypes = event_types_EventTypes;
 //# sourceMappingURL=webhooks.mjs.map
 ;// ./node_modules/openai/resources/index.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
@@ -141257,7 +141476,7 @@ class OpenAI {
         this.graders = new graders_Graders(this);
         this.vectorStores = new VectorStores(this);
         this.safety = new Safety(this);
-        this.webhooks = new webhooks_webhooks_Webhooks(this);
+        this.webhooks = new resources_webhooks_webhooks_Webhooks(this);
         this.beta = new beta_Beta(this);
         /**
          * Create large batches of API requests to run asynchronously.
@@ -142074,13 +142293,19 @@ class OpenAI {
                 /timed? ?out/i.test(String(response) + ('cause' in response ? String(response.cause) : ''));
             const shouldRetry = !x509Authentication || x509_transport_state_isTransientX509ConnectionError(response);
             if (retriesRemaining && !hasStreamingBody && shouldRetry) {
-                loggerFor(this).info(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - ${retryMessage}`);
-                loggerFor(this).debug(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} (${retryMessage})`, formatRequestDetails({
-                    retryOfRequestLogID,
-                    url,
-                    durationMs: headersTime - startTime,
-                    message: x509Authentication ? 'X.509 workload identity API connection failed.' : response.message,
-                }));
+                if (this.logLevel === 'info' || this.logLevel === 'debug') {
+                    loggerFor(this).info(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - ${retryMessage}`);
+                }
+                if (this.logLevel === 'debug') {
+                    loggerFor(this).debug(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} (${retryMessage})`, formatRequestDetails({
+                        retryOfRequestLogID,
+                        url,
+                        durationMs: headersTime - startTime,
+                        message: x509Authentication
+                            ? 'X.509 workload identity API connection failed.'
+                            : response.message,
+                    }));
+                }
                 return this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? requestLogID, observer, tokenFailed ? 'authentication' : isTimeout ? 'timeout' : 'connection', undefined, req.signal);
             }
             if (observer) {
@@ -142095,13 +142320,17 @@ class OpenAI {
                 : hasStreamingBody
                     ? 'error; streaming body cannot be retried'
                     : 'error; no more retries left';
-            loggerFor(this).info(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - ${terminalMessage}`);
-            loggerFor(this).debug(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} (${terminalMessage})`, formatRequestDetails({
-                retryOfRequestLogID,
-                url,
-                durationMs: headersTime - startTime,
-                message: x509Authentication ? 'X.509 workload identity API connection failed.' : response.message,
-            }));
+            if (this.logLevel === 'info' || this.logLevel === 'debug') {
+                loggerFor(this).info(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - ${terminalMessage}`);
+            }
+            if (this.logLevel === 'debug') {
+                loggerFor(this).debug(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} (${terminalMessage})`, formatRequestDetails({
+                    retryOfRequestLogID,
+                    url,
+                    durationMs: headersTime - startTime,
+                    message: x509Authentication ? 'X.509 workload identity API connection failed.' : response.message,
+                }));
+            }
             if (response instanceof OAuthError || response instanceof SubjectTokenProviderError) {
                 throw response;
             }
@@ -142131,12 +142360,14 @@ class OpenAI {
             });
         }
         observer?.received(response);
-        const specialHeaders = [...response.headers.entries()]
-            .filter(([name]) => name === 'x-request-id')
-            .map(([name, value]) => ', ' + name + ': ' + JSON.stringify(value))
-            .join('');
-        const responseInfo = `[${requestLogID}${retryLogStr}${specialHeaders}] ${req.method} ${redactURL(url)} ${response.ok ? 'succeeded' : 'failed'} with status ${response.status} in ${headersTime - startTime}ms`;
+        const formatResponseInfo = (received, requestID = received.headers.get('x-request-id')) => {
+            const requestIDHeader = requestID == null ? '' : ', x-request-id: ' + JSON.stringify(requestID);
+            return `[${requestLogID}${retryLogStr}${requestIDHeader}] ${req.method} ${redactURL(url)} ${received.ok ? 'succeeded' : 'failed'} with status ${received.status} in ${headersTime - startTime}ms`;
+        };
         if (!response.ok) {
+            // A custom transport can change both the headers and log level during cancellation.
+            // Snapshot the original request ID before awaiting the retry decision.
+            const originalRequestID = response.headers.get('x-request-id');
             const rejectedX509Credential = response.status === 401 &&
                 x509Authentication &&
                 security.bearerAuth &&
@@ -142178,14 +142409,18 @@ class OpenAI {
                 else {
                     await shims_CancelReadableStream(response.body);
                 }
-                loggerFor(this).info(`${responseInfo} - ${retryMessage}`);
-                loggerFor(this).debug(`[${requestLogID}] response error (${retryMessage})`, formatRequestDetails({
-                    retryOfRequestLogID,
-                    url: response.url,
-                    status: response.status,
-                    headers: response.headers,
-                    durationMs: headersTime - startTime,
-                }));
+                if (this.logLevel === 'info' || this.logLevel === 'debug') {
+                    loggerFor(this).info(`${formatResponseInfo(response, originalRequestID)} - ${retryMessage}`);
+                }
+                if (this.logLevel === 'debug') {
+                    loggerFor(this).debug(`[${requestLogID}] response error (${retryMessage})`, formatRequestDetails({
+                        retryOfRequestLogID,
+                        url: response.url,
+                        status: response.status,
+                        headers: response.headers,
+                        durationMs: headersTime - startTime,
+                    }));
+                }
                 return this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? requestLogID, observer, 'http', response.headers, req.signal);
             }
             // A 401 may allow a token refresh even when ordinary HTTP policy denies a retry.
@@ -142202,31 +142437,39 @@ class OpenAI {
                     ? `error; streaming body cannot be retried`
                     : `error; no more retries left`
                 : `error; not retryable`;
-            loggerFor(this).info(`${responseInfo} - ${retryMessage}`);
+            if (this.logLevel === 'info' || this.logLevel === 'debug') {
+                loggerFor(this).info(`${formatResponseInfo(response, originalRequestID)} - ${retryMessage}`);
+            }
             const errText = x509Authentication
                 ? await this.readX509ResponseError(response, options, timeout, controller, x509Authentication)
                 : await response.text().catch((err) => castToError(err).message);
             const errJSON = safeJSON(errText);
             const errMessage = errJSON ? undefined : errText;
-            loggerFor(this).debug(`[${requestLogID}] response error (${retryMessage})`, formatRequestDetails({
+            if (this.logLevel === 'debug') {
+                loggerFor(this).debug(`[${requestLogID}] response error (${retryMessage})`, formatRequestDetails({
+                    retryOfRequestLogID,
+                    url: response.url,
+                    status: response.status,
+                    headers: response.headers,
+                    message: errMessage,
+                    durationMs: Date.now() - startTime,
+                }));
+            }
+            const err = this.makeStatusError(response.status, errJSON, errMessage, response.headers);
+            throw err;
+        }
+        if (this.logLevel === 'info' || this.logLevel === 'debug') {
+            loggerFor(this).info(formatResponseInfo(response));
+        }
+        if (this.logLevel === 'debug') {
+            loggerFor(this).debug(`[${requestLogID}] response start`, formatRequestDetails({
                 retryOfRequestLogID,
                 url: response.url,
                 status: response.status,
                 headers: response.headers,
-                message: errMessage,
-                durationMs: Date.now() - startTime,
+                durationMs: headersTime - startTime,
             }));
-            const err = this.makeStatusError(response.status, errJSON, errMessage, response.headers);
-            throw err;
         }
-        loggerFor(this).info(responseInfo);
-        loggerFor(this).debug(`[${requestLogID}] response start`, formatRequestDetails({
-            retryOfRequestLogID,
-            url: response.url,
-            status: response.status,
-            headers: response.headers,
-            durationMs: headersTime - startTime,
-        }));
         const continueRequest = x509Authentication?.continuation();
         x509Authentication?.releaseRequestCredentials();
         __classPrivateFieldGet(this, _OpenAI_responseAttempts, "f").set(controller, {
@@ -142350,28 +142593,78 @@ class OpenAI {
     async retryRequest(options, retriesRemaining, requestLogID, observer, reason, responseHeaders, requestSignal = options.signal) {
         let timeoutMillis;
         let delaySource = 'backoff';
-        // Note the `retry-after-ms` header may not be standard, but is a good idea and we'd like proactive support for it.
-        const retryAfterMillisHeader = responseHeaders?.get('retry-after-ms');
+        // Number requires the whole value. Exclude its non-decimal forms and skip empty headers.
+        const parseDelay = (value) => (/^0[box]/i.test(value) ? NaN : Number(value));
+        const retryAfterMillisHeader = responseHeaders?.get('retry-after-ms')?.trim();
+        let rejectedMillis;
         if (retryAfterMillisHeader) {
-            const timeoutMs = parseFloat(retryAfterMillisHeader);
-            if (!Number.isNaN(timeoutMs)) {
-                timeoutMillis = timeoutMs;
-                delaySource = 'retry-after-ms';
+            const timeoutMs = parseDelay(retryAfterMillisHeader);
+            if (Number.isFinite(timeoutMs)) {
+                if (timeoutMs < 0) {
+                    rejectedMillis = timeoutMs;
+                }
+                else {
+                    timeoutMillis = timeoutMs;
+                    delaySource = 'retry-after-ms';
+                }
             }
         }
-        // About the Retry-After header: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Retry-After
-        const retryAfterHeader = responseHeaders?.get('retry-after');
+        // Keep the existing parser for secondary fields that were already eligible.
+        const newlyConsidered = timeoutMillis === undefined &&
+            retryAfterMillisHeader !== undefined &&
+            !Number.isNaN(parseFloat(retryAfterMillisHeader));
+        const rawRetryAfter = responseHeaders?.get('retry-after');
+        // Check before trim() can erase a non-ASCII space or control character.
+        const retryAfterHeader = newlyConsidered && rawRetryAfter && /[^\t\x20-\x7e]/.test(rawRetryAfter)
+            ? undefined
+            : rawRetryAfter?.trim();
+        const parseDateDelay = (value) => {
+            if (!newlyConsidered)
+                return Date.parse(value) - Date.now();
+            // Normalize the two obsolete HTTP forms to GMT and reject dates the runtime silently fixes.
+            const now = Date.now();
+            let standard = value;
+            if (value.length === 24) {
+                standard = value
+                    .replace(/^(\w{3}) (\w{3}) ([ \d]\d) (\d\d:\d\d:\d\d) (\d{4})$/, '$1, $3 $2 $5 $4 GMT')
+                    .replace(',  ', ', 0');
+            }
+            else if (value.indexOf(',') > 3) {
+                const rfc850 = /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d\d)-(\w{3})-(\d\d) (\d\d:\d\d:\d\d) GMT$/.exec(value);
+                if (!rfc850)
+                    return NaN;
+                // A two-digit year more than 50 years ahead belongs in the previous century.
+                const limit = new Date(now);
+                const month = limit.getUTCMonth();
+                limit.setUTCFullYear(limit.getUTCFullYear() + 50);
+                // Keep a February 29 cutoff from rolling into March in a non-leap year.
+                if (limit.getUTCMonth() !== month)
+                    limit.setUTCHours(0, 0, 0, -1);
+                const year = Math.floor(limit.getUTCFullYear() / 100) * 100 + Number(rfc850[4]);
+                const format = (yyyy) => `${value.slice(0, 3)}, ${rfc850[2]} ${rfc850[3]} ${yyyy} ${rfc850[5]} GMT`;
+                standard = format(year);
+                if (Date.parse(standard) > limit.getTime())
+                    standard = format(year - 100);
+            }
+            if (standard.length !== 29)
+                return NaN;
+            const date = Date.parse(standard);
+            return new Date(date).toUTCString() === standard ? date - now : NaN;
+        };
         if (retryAfterHeader && timeoutMillis === undefined) {
             delaySource = 'retry-after';
-            const timeoutSeconds = parseFloat(retryAfterHeader);
+            const timeoutSeconds = parseDelay(retryAfterHeader);
             if (!Number.isNaN(timeoutSeconds)) {
                 timeoutMillis = timeoutSeconds * 1000;
             }
-            else {
-                timeoutMillis = Date.parse(retryAfterHeader) - Date.now();
+            else if (Number.isNaN(parseFloat(retryAfterHeader))) {
+                // Date.parse can read a malformed numeric delay such as "1junk" as a date.
+                timeoutMillis = parseDateDelay(retryAfterHeader);
             }
         }
-        const serverDelayMs = timeoutMillis;
+        const serverDelayMs = timeoutMillis !== undefined && Number.isFinite(timeoutMillis) && timeoutMillis >= 0
+            ? timeoutMillis
+            : (rejectedMillis ?? timeoutMillis);
         // If the API asks us to wait a certain amount of time, just do what it
         // says, but otherwise calculate a default
         if (timeoutMillis === undefined ||
@@ -143078,7 +143371,7 @@ OpenAI.FineTuning = FineTuning;
 OpenAI.Graders = graders_Graders;
 OpenAI.VectorStores = VectorStores;
 OpenAI.Safety = Safety;
-OpenAI.Webhooks = webhooks_webhooks_Webhooks;
+OpenAI.Webhooks = resources_webhooks_webhooks_Webhooks;
 OpenAI.Beta = beta_Beta;
 OpenAI.Batches = resources_batches_Batches;
 OpenAI.Uploads = Uploads;
@@ -143407,8 +143700,9 @@ function audioURLMatchesFormat(url, format) {
     const payload = url.slice(header.length);
     return isBase64Payload(payload) && audioInputFormat(declared, payload);
 }
-function isReplayableAudioInput(value, role) {
-    if (role !== 'user' || !native_response_message_isObj(value)) {
+// Replaying a user message or a tool result requires the same audio source checks.
+function isReplayableAudioPart(value) {
+    if (!native_response_message_isObj(value)) {
         return false;
     }
     const fileId = emitted(value, 'file_id');
@@ -143419,7 +143713,10 @@ function isReplayableAudioInput(value, role) {
             fileId.trim().length > 0 &&
             (format === undefined || audioInputFormat(format))
         : fileId === undefined && audioURLMatchesFormat(audioURL, format);
-    return validSource && inputCacheBreakpoint(emitted(value, 'prompt_cache_breakpoint'), role);
+    return validSource && inputCacheBreakpoint(emitted(value, 'prompt_cache_breakpoint'), 'user');
+}
+function isReplayableAudioInput(value, role) {
+    return role === 'user' && isReplayableAudioPart(value);
 }
 function inputImageDetail(detail, role) {
     if (detail === undefined || detail === null) {
@@ -143565,6 +143862,7 @@ function isNativeResponseReasoning(value) {
 ;// ./node_modules/openai/lib/responses/ResponseInputItems.mjs
 /* unused harmony import specifier */ var ResponseInputItems_isReplayableVideoURL;
 /* unused harmony import specifier */ var ResponseInputItems_isReplayableAudioInput;
+/* unused harmony import specifier */ var ResponseInputItems_isReplayableAudioPart;
 /* unused harmony import specifier */ var ResponseInputItems_isObj;
 
 
@@ -143580,13 +143878,16 @@ const videoCallId = /^[\s\S]{1,64}$/u;
  * Client calls and results can be supplied on separate turns. Stored messages
  * containing media without a usable source are omitted in full.
  *
- * @throws {TypeError} If an item type is not supported by the installed SDK.
+ * @throws {TypeError} If the SDK cannot handle an item type or the supplied
+ * history contains tool audio that cannot be resubmitted.
  */
 function toResponseInputItems(items) {
     const inputItems = [];
     const pending = new Map();
+    let itemIndex = 0;
     for (const item of items) {
-        const inputItem = toResponseInputItem(item);
+        const inputItem = normalizeInputItem(item, itemIndex);
+        itemIndex += 1;
         if (!inputItem) {
             continue;
         }
@@ -143649,6 +143950,18 @@ function toResponseInputItems(items) {
  * @throws {TypeError} If the item type is not supported by the installed SDK.
  */
 function toResponseInputItem(item) {
+    return normalizeInputItem(item);
+}
+function normalizeInputItem(item, itemIndex) {
+    const partIndex = invalidToolOutputIndex(item);
+    if (partIndex !== null) {
+        // Dropping a result from a transcript would leave a call without its output.
+        if (itemIndex === undefined) {
+            return null;
+        }
+        const location = partIndex < 0 ? 'output' : `output[${partIndex}]`;
+        throw new TypeError(`Cannot replay tool audio at items[${itemIndex}].${location}. Supply the original recording or continue from the stored response.`);
+    }
     switch (item.type) {
         case undefined:
         case 'message': {
@@ -143816,11 +144129,11 @@ function toResponseInputItem(item) {
             return withoutCreatedBy;
         }
         case 'custom_tool_call_output': {
-            if ('status' in item && item.status !== 'completed') {
+            // SAFETY: Runtime API items may contain the output-only created_by field; this view permits removing it without changing the declared input type.
+            const { created_by: _createdBy, status, ...inputItem } = item;
+            if (status !== undefined && status !== null && status !== 'completed') {
                 return null;
             }
-            // SAFETY: Runtime API items may contain the output-only created_by field; this view permits removing it without changing the declared input type.
-            const { created_by: _createdBy, status: _status, ...inputItem } = item;
             // SAFETY: The item discriminator selects its matching input type; removing output-only provenance fields preserves the remaining wire input fields.
             return inputItem;
         }
@@ -143894,6 +144207,80 @@ function isReplayableMessage(item) {
         }
     }
     return true;
+}
+// Inspect own data fields before using a tag to skip audio validation. A getter
+// could otherwise present text here and serialize as audio on the next read.
+// Return -1 when the output itself is unsafe and no part can be identified.
+function invalidToolOutputIndex(item) {
+    if (!('output' in item)) {
+        return null;
+    }
+    const type = hasDataField(item, 'type') ? item.type : undefined;
+    if (type !== undefined && type !== 'function_call_output' && type !== 'custom_tool_call_output') {
+        return null;
+    }
+    const field = Object.getOwnPropertyDescriptor(item, 'output');
+    if (!field || !('value' in field)) {
+        return -1;
+    }
+    const output = item.output;
+    const unsafeResult = type === undefined ||
+        !field.enumerable ||
+        !ResponseInputItems_isObj(item) ||
+        hasUnsafeAudioFields(item) ||
+        ((Array.isArray(output) || ResponseInputItems_isObj(output)) && hasJSONHook(output));
+    if (!Array.isArray(output)) {
+        return unsafeResult ? -1 : null;
+    }
+    for (let index = 0; index < output.length; index += 1) {
+        if (!hasDataField(output, index)) {
+            return index;
+        }
+        const part = output[index];
+        if (!ResponseInputItems_isObj(part) ||
+            !hasDataField(part, 'type') ||
+            // oxlint-disable-next-line anti-slop/no-runtime-typeof -- A boxed tag can serialize as audio after bypassing a literal comparison.
+            typeof part.type !== 'string' ||
+            hasUnsafeAudioFields(part)) {
+            return index;
+        }
+        if (part.type === 'input_audio' &&
+            (unsafeResult ||
+                (('call_id' in item || type === 'custom_tool_call_output') && !hasDataField(item, 'call_id')) ||
+                (type === 'custom_tool_call_output' &&
+                    (!('call_id' in item) || item.call_id === undefined || item.call_id === null)) ||
+                hasUnsafeAudioFields(Object.getOwnPropertyDescriptor(part, 'format')?.value) ||
+                hasUnsafeAudioFields(Object.getOwnPropertyDescriptor(part, 'prompt_cache_breakpoint')?.value) ||
+                !ResponseInputItems_isReplayableAudioPart(part))) {
+            return index;
+        }
+    }
+    return unsafeResult ? -1 : null;
+}
+function hasDataField(value, key) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    // JSON serializes object fields by enumeration, but array elements by index.
+    return (descriptor !== undefined &&
+        'value' in descriptor &&
+        (descriptor.enumerable === true || Array.isArray(value)));
+}
+// Replay keeps the original recording and metadata. A getter could produce a
+// different value when JSON reads it again, even if the first value is valid.
+function hasUnsafeAudioFields(value) {
+    return ResponseInputItems_isObj(value) && (hasJSONHook(value) || Object.keys(value).some((key) => !hasDataField(value, key)));
+}
+// A serializer can redact a recording after validation. Inspect the first
+// descriptor JSON would see without running a getter or the hook itself.
+// oxlint-disable-next-line anti-slop/no-object-parameters -- Serialization applies to both arrays and records, regardless of their prototype.
+function hasJSONHook(value) {
+    for (let owner = value; owner !== null && owner !== undefined; owner = Object.getPrototypeOf(owner)) {
+        const hook = Object.getOwnPropertyDescriptor(owner, 'toJSON');
+        if (hook) {
+            // oxlint-disable-next-line anti-slop/no-runtime-typeof -- JSON calls only callable toJSON values. An undefined guard is safe.
+            return !('value' in hook) || typeof hook.value === 'function';
+        }
+    }
+    return false;
 }
 // Nested objects are serialized in place. Required fields must be visible to JSON.
 function isStoredObject(value, ...required) {
