@@ -115837,6 +115837,16 @@ const castToError = (err) => {
 
 class OpenAIError extends Error {
 }
+function serializeError(value) {
+    try {
+        return JSON.stringify(value);
+    }
+    catch {
+        // A deeply nested response can exceed the serializer's stack. Keep the
+        // original payload on APIError.error even when it cannot be formatted.
+        return 'Could not serialize the provider error';
+    }
+}
 class error_APIError extends OpenAIError {
     constructor(status, error, message, headers) {
         super(`${error_APIError.makeMessage(status, error, message)}`);
@@ -115853,9 +115863,9 @@ class error_APIError extends OpenAIError {
         const msg = error?.message
             ? typeof error.message === 'string'
                 ? error.message
-                : JSON.stringify(error.message)
+                : serializeError(error.message)
             : error
-                ? JSON.stringify(error)
+                ? serializeError(error)
                 : message;
         if (status && msg) {
             return `${status} ${msg}`;
@@ -116345,7 +116355,7 @@ function decodeUTF8(bytes) {
 }
 //# sourceMappingURL=bytes.mjs.map
 ;// ./node_modules/openai/internal/decoders/line.mjs
-var _LineDecoder_instances, line_LineDecoder_buffer, _LineDecoder_start, _LineDecoder_end, _LineDecoder_searchIndex, _LineDecoder_skipLeadingLF, _LineDecoder_append;
+var _LineDecoder_instances, line_LineDecoder_buffer, _LineDecoder_start, _LineDecoder_end, _LineDecoder_searchIndex, _LineDecoder_skipLeadingLF, _LineDecoder_decodeBuffered, _LineDecoder_append;
 
 
 /** Maximum backing-buffer capacity retained when completed lines leave little active data. */
@@ -116388,15 +116398,12 @@ class line_LineDecoder {
             return [];
         }
         let binaryChunk;
-        if (chunk instanceof ArrayBuffer) {
-            binaryChunk = new Uint8Array(chunk);
-            // oxlint-disable-next-line anti-slop/no-runtime-typeof -- The line decoder accepts both text and binary chunks and must select the matching decoding path.
-        }
-        else if (typeof chunk === 'string') {
+        // oxlint-disable-next-line anti-slop/no-runtime-typeof -- The line decoder accepts both text and binary chunks and must select the matching decoding path.
+        if (typeof chunk === 'string') {
             binaryChunk = bytes_encodeUTF8(chunk);
         }
         else {
-            binaryChunk = chunk;
+            binaryChunk = ArrayBuffer.isView(chunk) ? chunk : new Uint8Array(chunk);
         }
         if (binaryChunk.length === 0) {
             return [];
@@ -116410,47 +116417,18 @@ class line_LineDecoder {
                 return [];
             }
         }
-        __classPrivateFieldGet(this, _LineDecoder_instances, "m", _LineDecoder_append).call(this, binaryChunk);
-        const lines = [];
-        let patternIndex;
-        while ((patternIndex = line_findNewlineIndex(__classPrivateFieldGet(this, line_LineDecoder_buffer, "f"), __classPrivateFieldGet(this, _LineDecoder_searchIndex, "f"), __classPrivateFieldGet(this, _LineDecoder_end, "f"))) != null) {
-            const line = decodeUTF8(__classPrivateFieldGet(this, line_LineDecoder_buffer, "f").subarray(__classPrivateFieldGet(this, _LineDecoder_start, "f"), patternIndex.preceding));
-            lines.push(line);
-            __classPrivateFieldSet(this, _LineDecoder_start, patternIndex.index, "f");
-            if (patternIndex.carriage) {
-                if (__classPrivateFieldGet(this, _LineDecoder_start, "f") < __classPrivateFieldGet(this, _LineDecoder_end, "f") && __classPrivateFieldGet(this, line_LineDecoder_buffer, "f")[__classPrivateFieldGet(this, _LineDecoder_start, "f")] === 0x0a) {
-                    __classPrivateFieldSet(this, _LineDecoder_start, __classPrivateFieldGet(this, _LineDecoder_start, "f") + 1, "f");
-                }
-                else if (__classPrivateFieldGet(this, _LineDecoder_start, "f") === __classPrivateFieldGet(this, _LineDecoder_end, "f")) {
-                    __classPrivateFieldSet(this, _LineDecoder_skipLeadingLF, true, "f");
-                }
-            }
-            __classPrivateFieldSet(this, _LineDecoder_searchIndex, __classPrivateFieldGet(this, _LineDecoder_start, "f"), "f");
+        // Decode a single line (optionally followed by a blank line) once. Splitting
+        // a whole record can keep a large data field alive through a short event name.
+        const { length } = binaryChunk;
+        if (__classPrivateFieldGet(this, _LineDecoder_start, "f") === __classPrivateFieldGet(this, _LineDecoder_end, "f") &&
+            length <= MAX_RETAINED_BUFFER_BYTES &&
+            binaryChunk[length - 1] === 0x0a &&
+            binaryChunk.indexOf(0x0a, 0) >= length - 2 &&
+            !binaryChunk.includes(0x0d, 0)) {
+            const text = decodeUTF8(binaryChunk);
+            return text.endsWith('\n\n') ? [text.slice(0, -2), ''] : [text.slice(0, -1)];
         }
-        __classPrivateFieldSet(this, _LineDecoder_searchIndex, __classPrivateFieldGet(this, _LineDecoder_end, "f"), "f");
-        if (__classPrivateFieldGet(this, _LineDecoder_start, "f") === __classPrivateFieldGet(this, _LineDecoder_end, "f")) {
-            __classPrivateFieldSet(this, _LineDecoder_start, 0, "f");
-            __classPrivateFieldSet(this, _LineDecoder_end, 0, "f");
-            __classPrivateFieldSet(this, _LineDecoder_searchIndex, 0, "f");
-            if (__classPrivateFieldGet(this, line_LineDecoder_buffer, "f").length > MAX_RETAINED_BUFFER_BYTES) {
-                __classPrivateFieldSet(this, line_LineDecoder_buffer, new Uint8Array(), "f");
-            }
-        }
-        else if (lines.length > 0 && __classPrivateFieldGet(this, line_LineDecoder_buffer, "f").length > MAX_RETAINED_BUFFER_BYTES) {
-            const length = __classPrivateFieldGet(this, _LineDecoder_end, "f") - __classPrivateFieldGet(this, _LineDecoder_start, "f");
-            if (length <= MAX_RETAINED_BUFFER_BYTES || __classPrivateFieldGet(this, line_LineDecoder_buffer, "f").length > length * 4) {
-                const capacity = length <= MAX_RETAINED_BUFFER_BYTES
-                    ? Math.min(Math.max(length * 2, 256), MAX_RETAINED_BUFFER_BYTES)
-                    : length * 2;
-                const buffer = new Uint8Array(capacity);
-                buffer.set(__classPrivateFieldGet(this, line_LineDecoder_buffer, "f").subarray(__classPrivateFieldGet(this, _LineDecoder_start, "f"), __classPrivateFieldGet(this, _LineDecoder_end, "f")));
-                __classPrivateFieldSet(this, line_LineDecoder_buffer, buffer, "f");
-                __classPrivateFieldSet(this, _LineDecoder_start, 0, "f");
-                __classPrivateFieldSet(this, _LineDecoder_end, length, "f");
-                __classPrivateFieldSet(this, _LineDecoder_searchIndex, length, "f");
-            }
-        }
-        return lines;
+        return __classPrivateFieldGet(this, _LineDecoder_instances, "m", _LineDecoder_decodeBuffered).call(this, binaryChunk);
     }
     /** Emits the remaining unterminated line, or returns an empty array when idle. */
     flush() {
@@ -116461,7 +116439,49 @@ class line_LineDecoder {
         return this.decode('\n');
     }
 }
-line_LineDecoder_buffer = new WeakMap(), _LineDecoder_start = new WeakMap(), _LineDecoder_end = new WeakMap(), _LineDecoder_searchIndex = new WeakMap(), _LineDecoder_skipLeadingLF = new WeakMap(), _LineDecoder_instances = new WeakSet(), _LineDecoder_append = function _LineDecoder_append(chunk) {
+line_LineDecoder_buffer = new WeakMap(), _LineDecoder_start = new WeakMap(), _LineDecoder_end = new WeakMap(), _LineDecoder_searchIndex = new WeakMap(), _LineDecoder_skipLeadingLF = new WeakMap(), _LineDecoder_instances = new WeakSet(), _LineDecoder_decodeBuffered = function _LineDecoder_decodeBuffered(binaryChunk) {
+    __classPrivateFieldGet(this, _LineDecoder_instances, "m", _LineDecoder_append).call(this, binaryChunk);
+    const lines = [];
+    let patternIndex;
+    while ((patternIndex = line_findNewlineIndex(__classPrivateFieldGet(this, line_LineDecoder_buffer, "f"), __classPrivateFieldGet(this, _LineDecoder_searchIndex, "f"), __classPrivateFieldGet(this, _LineDecoder_end, "f"))) != null) {
+        const line = decodeUTF8(__classPrivateFieldGet(this, line_LineDecoder_buffer, "f").subarray(__classPrivateFieldGet(this, _LineDecoder_start, "f"), patternIndex.preceding));
+        lines.push(line);
+        __classPrivateFieldSet(this, _LineDecoder_start, patternIndex.index, "f");
+        if (patternIndex.carriage) {
+            if (__classPrivateFieldGet(this, _LineDecoder_start, "f") < __classPrivateFieldGet(this, _LineDecoder_end, "f") && __classPrivateFieldGet(this, line_LineDecoder_buffer, "f")[__classPrivateFieldGet(this, _LineDecoder_start, "f")] === 0x0a) {
+                __classPrivateFieldSet(this, _LineDecoder_start, __classPrivateFieldGet(this, _LineDecoder_start, "f") + 1, "f");
+            }
+            else if (__classPrivateFieldGet(this, _LineDecoder_start, "f") === __classPrivateFieldGet(this, _LineDecoder_end, "f")) {
+                __classPrivateFieldSet(this, _LineDecoder_skipLeadingLF, true, "f");
+            }
+        }
+        __classPrivateFieldSet(this, _LineDecoder_searchIndex, __classPrivateFieldGet(this, _LineDecoder_start, "f"), "f");
+    }
+    __classPrivateFieldSet(this, _LineDecoder_searchIndex, __classPrivateFieldGet(this, _LineDecoder_end, "f"), "f");
+    if (__classPrivateFieldGet(this, _LineDecoder_start, "f") === __classPrivateFieldGet(this, _LineDecoder_end, "f")) {
+        __classPrivateFieldSet(this, _LineDecoder_start, 0, "f");
+        __classPrivateFieldSet(this, _LineDecoder_end, 0, "f");
+        __classPrivateFieldSet(this, _LineDecoder_searchIndex, 0, "f");
+        if (__classPrivateFieldGet(this, line_LineDecoder_buffer, "f").length > MAX_RETAINED_BUFFER_BYTES) {
+            __classPrivateFieldSet(this, line_LineDecoder_buffer, new Uint8Array(), "f");
+        }
+    }
+    else if (lines.length > 0 && __classPrivateFieldGet(this, line_LineDecoder_buffer, "f").length > MAX_RETAINED_BUFFER_BYTES) {
+        const length = __classPrivateFieldGet(this, _LineDecoder_end, "f") - __classPrivateFieldGet(this, _LineDecoder_start, "f");
+        if (length <= MAX_RETAINED_BUFFER_BYTES || __classPrivateFieldGet(this, line_LineDecoder_buffer, "f").length > length * 4) {
+            const capacity = length <= MAX_RETAINED_BUFFER_BYTES
+                ? Math.min(Math.max(length * 2, 256), MAX_RETAINED_BUFFER_BYTES)
+                : length * 2;
+            const buffer = new Uint8Array(capacity);
+            buffer.set(__classPrivateFieldGet(this, line_LineDecoder_buffer, "f").subarray(__classPrivateFieldGet(this, _LineDecoder_start, "f"), __classPrivateFieldGet(this, _LineDecoder_end, "f")));
+            __classPrivateFieldSet(this, line_LineDecoder_buffer, buffer, "f");
+            __classPrivateFieldSet(this, _LineDecoder_start, 0, "f");
+            __classPrivateFieldSet(this, _LineDecoder_end, length, "f");
+            __classPrivateFieldSet(this, _LineDecoder_searchIndex, length, "f");
+        }
+    }
+    return lines;
+}, _LineDecoder_append = function _LineDecoder_append(chunk) {
     if (__classPrivateFieldGet(this, _LineDecoder_end, "f") + chunk.length > __classPrivateFieldGet(this, line_LineDecoder_buffer, "f").length) {
         const length = __classPrivateFieldGet(this, _LineDecoder_end, "f") - __classPrivateFieldGet(this, _LineDecoder_start, "f");
         if (__classPrivateFieldGet(this, _LineDecoder_start, "f") >= __classPrivateFieldGet(this, line_LineDecoder_buffer, "f").length / 2 && length + chunk.length <= __classPrivateFieldGet(this, line_LineDecoder_buffer, "f").length) {
@@ -116540,6 +116560,22 @@ function lineEndingLength(buffer, index) {
 }
 //# sourceMappingURL=line.mjs.map
 ;// ./node_modules/openai/internal/stream-utils.mjs
+
+// The SSE reader can abort its controller for cleanup without a caller stop.
+const sseReaderAborts = new WeakMap();
+function checkSSEAbort(signal, caller, userAbortError) {
+    if (!signal?.aborted) {
+        return;
+    }
+    const cause = caller.aborted ? undefined : sseReaderAborts.get(signal);
+    if (cause === 'done') {
+        return;
+    }
+    if (cause === 'interrupted') {
+        throw new error_APIConnectionError({ message: 'Response stream interrupted.' });
+    }
+    throw userAbortError();
+}
 /** Only undecorated SDK JSON decoders produce exclusively enumerable, cloneable wire data. */
 const jsonStreams = new WeakSet();
 /**
@@ -116603,6 +116639,18 @@ function stream_utils_ReadableStreamToAsyncIterable(stream) {
             return this;
         },
     };
+}
+// Only native SDK streams can apply a synchronous transform in their SSE parser.
+// Keep the iterator factory private to the stream's lifetime and off its public API.
+const mappedSSEIterators = new WeakMap();
+// A custom iterator may need return() to unblock next(). An async generator
+// queues return() behind that read, so tee must close the underlying source.
+// The client and Stream can come from different CommonJS and ESM copies.
+const teeSourcesKey = Symbol.for('openai.node.teeSources.v1');
+const stream_utils_registry = Object.getOwnPropertyDescriptor(globalThis, teeSourcesKey);
+const teeSources = stream_utils_registry?.value instanceof WeakMap ? stream_utils_registry.value : new WeakMap();
+if (!stream_utils_registry && Object.isExtensible(globalThis)) {
+    Object.defineProperty(globalThis, teeSourcesKey, { value: teeSources });
 }
 //# sourceMappingURL=stream-utils.mjs.map
 ;// ./node_modules/openai/internal/utils/log.mjs
@@ -116768,9 +116816,6 @@ function createStreamTeeQueue() {
     let head = 0;
     let canceled = false;
     return {
-        get length() {
-            return entries.length - head;
-        },
         get canceled() {
             return canceled;
         },
@@ -116833,72 +116878,53 @@ class streaming_Stream {
     static fromSSEResponse(response, controller, client, synthesizeEventData, streamMode = 'legacy') {
         let consumed = false;
         const logger = client ? loggerFor(client) : console;
-        async function* iterator() {
+        function claim() {
             if (consumed) {
                 throw new OpenAIError('Cannot iterate over a consumed stream, use `.tee()` to split the stream.');
             }
             consumed = true;
-            let done = false;
-            let receivedCompletionSentinel = false;
-            const messages = streaming_iterSSEMessages(response, controller);
-            const closeMessages = messages.return.bind(messages);
-            messages.return = (value) => {
-                // Abort before nested iterator cleanup can wait on the response body's cancellation.
-                if (!receivedCompletionSentinel) {
-                    controller.abort();
-                }
-                return closeMessages(value);
-            };
-            try {
-                for await (const sse of messages) {
-                    if (sse.data === '[DONE]') {
-                        receivedCompletionSentinel = true;
-                        break;
-                    }
-                    let data;
-                    try {
-                        data = JSON.parse(sse.data);
-                    }
-                    catch {
-                        logger.error(`Could not parse message into JSON:`);
-                        logger.error(`From chunk:`);
-                        throw new SyntaxError('Error reading response: malformed server-sent event JSON.');
-                    }
-                    if (streamMode === 'legacy') {
-                        if (sse.event?.startsWith('thread.')) {
-                            // SAFETY: Named SSE events use the public stream's event/data envelope; Item is the caller-selected API event contract.
-                            yield { event: sse.event, data };
-                            continue;
-                        }
-                        if (sse.event === 'error') {
-                            throw new error_APIError(undefined, data?.error ?? data, undefined, response.headers);
-                        }
-                        if (data && data.error) {
-                            throw new error_APIError(undefined, data.error, undefined, response.headers);
-                        }
-                    }
-                    yield synthesizeEventData ? { event: sse.event, data } : data;
-                }
-                done = true;
-            }
-            catch (e) {
-                // Abort errors and cleanup failures after the completion sentinel are non-fatal.
-                if (receivedCompletionSentinel ||
-                    isTransportAbortError(e) ||
-                    (controller.signal.aborted && e === controller.signal.reason)) {
-                    return;
-                }
-                throw e;
-            }
-            finally {
-                // If the user `break`s, abort the ongoing request.
-                if (!done) {
-                    controller.abort();
-                }
-            }
+            return undefined;
         }
-        const stream = new streaming_Stream(iterator, controller, client);
+        function parse(sse) {
+            let data;
+            try {
+                data = JSON.parse(sse.data);
+            }
+            catch {
+                logger.error(`Could not parse message into JSON:`);
+                logger.error(`From chunk:`);
+                throw new SyntaxError('Error reading response: malformed server-sent event JSON.');
+            }
+            if (streamMode === 'legacy') {
+                if (sse.event?.startsWith('thread.')) {
+                    // SAFETY: Named SSE events use the public stream's event/data envelope; Item is the caller-selected API event contract.
+                    return { event: sse.event, data };
+                }
+                if (sse.event === 'error') {
+                    throw new error_APIError(undefined, data?.error ?? data, undefined, response.headers);
+                }
+                if (data && data.error) {
+                    throw new error_APIError(undefined, data.error, undefined, response.headers);
+                }
+            }
+            return synthesizeEventData ? { event: sse.event, data } : data;
+        }
+        const stream = new streaming_Stream(() => iterateSSE(response, controller, parse, claim), controller, client);
         jsonStreams.add(stream);
+        mappedSSEIterators.set(stream, (start, transform, fallback) => {
+            if (start !== defaultStreamIterator) {
+                return fallback();
+            }
+            // A beta helper can install an iterator even after a caller obtains
+            // one. Honor the decoration at the first next(), before claiming the body.
+            function startMapped() {
+                if (!mappedSSEIterators.has(stream)) {
+                    return fallback();
+                }
+                return claim();
+            }
+            return iterateSSE(response, controller, (event) => transform(parse(event)), startMapped, 'mapped');
+        });
         return stream;
     }
     /**
@@ -117009,6 +117035,7 @@ class streaming_Stream {
     __betaTransformIterator(transform) {
         this.iterator = transform(this.iterator.bind(this));
         jsonStreams.delete(this);
+        mappedSSEIterators.delete(this);
     }
     /**
      * Splits the stream into two streams which can be
@@ -117024,24 +117051,35 @@ class streaming_Stream {
         const { controller } = this;
         const left = createStreamTeeQueue();
         const right = createStreamTeeQueue();
-        const iterator = this.iterator();
+        const iterator = this[Symbol.asyncIterator]();
+        const source = teeSources.get(iterator)?.() ?? iterator;
         const teeIterator = (queue) => ({
             next: () => {
                 if (queue.canceled) {
                     return Promise.resolve({ value: undefined, done: true });
                 }
-                if (queue.length === 0) {
-                    const result = iterator.next();
-                    left.enqueue(result);
-                    right.enqueue(result);
+                const buffered = queue.dequeue();
+                if (buffered) {
+                    return buffered;
                 }
-                return queue.dequeue();
+                // A synchronous pull can call the sibling's next(). Reserve its place
+                // before starting the read, while still starting the read synchronously.
+                let result;
+                const shared = Promise.resolve().then(() => result);
+                (queue === left ? right : left).enqueue(shared);
+                try {
+                    result = iterator.next();
+                }
+                catch (error) {
+                    result = Promise.reject(error);
+                }
+                return shared;
             },
             return: async () => {
                 if (!queue.canceled) {
                     queue.cancel();
                     if (left.canceled && right.canceled) {
-                        await __classPrivateFieldGet(this, _Stream_instances, "m", _Stream_cancelIterator).call(this, iterator, controller);
+                        await __classPrivateFieldGet(this, _Stream_instances, "m", _Stream_cancelIterator).call(this, source, controller);
                     }
                 }
                 return { value: undefined, done: true };
@@ -117101,7 +117139,19 @@ _Stream_cancelIterator = async function _Stream_cancelIterator(iterator, control
         await Reflect.apply(returnMethod, iterator, []);
     }
 };
-function createAbortableSSESource(body, signal) {
+const { [Symbol.asyncIterator]: defaultStreamIterator } = streaming_Stream.prototype;
+// A wrapped read or cancellation can stay pending after abort. Keep its
+// handlers outside the request scope so it cannot retain the stream.
+const ignoreCancellationError = () => undefined;
+async function forwardResult(pending, resolve, reject) {
+    try {
+        resolve(await pending);
+    }
+    catch (error) {
+        reject(error);
+    }
+}
+function createAbortableSSESource(body, signal, beforeReturn) {
     const reader = typeof body.getReader === 'function' ? body.getReader() : undefined;
     const source = reader
         ? {
@@ -117110,14 +117160,18 @@ function createAbortableSSESource(body, signal) {
         }
         : shims_ReadableStreamToAsyncIterable(body)[Symbol.asyncIterator]();
     const ended = { value: undefined, done: true };
+    const ready = { value: { bytes: undefined }, done: false };
     let closed = false;
     let canceled = false;
     let cancellation;
     let interrupt;
-    const waitForAbort = () => 
+    // Settle one promise from either the transport or abort. A separate abort
+    // promise and Promise.race would allocate several promises per fragment.
+    const interruptible = (pending, onAbort) => 
     // oxlint-disable-next-line promise/avoid-new -- AbortSignal callbacks need a portable Promise bridge.
-    new Promise((resolve) => {
-        interrupt = resolve;
+    new Promise((resolve, reject) => {
+        interrupt = () => resolve(onAbort);
+        void forwardResult(pending, resolve, reject);
     });
     const cancel = () => {
         if (canceled || closed) {
@@ -117130,12 +117184,18 @@ function createAbortableSSESource(body, signal) {
         catch (error) {
             cancellation = Promise.reject(error);
         }
-        cancellation.catch(() => undefined);
+        cancellation.catch(ignoreCancellationError);
         return cancellation;
     };
     const abort = () => {
         queueMicrotask(() => {
-            interrupt?.();
+            const resume = interrupt;
+            if (resume) {
+                // Preserve the ordering of competing transport failures. Cancellation
+                // had one promise reaction before abort won the race. A read had two
+                // because it also mapped abort to the end-of-stream result.
+                queueMicrotask(canceled ? resume : () => queueMicrotask(resume));
+            }
             cancel();
         });
     };
@@ -117144,36 +117204,26 @@ function createAbortableSSESource(body, signal) {
             if (signal.aborted) {
                 return ended;
             }
-            const aborted = waitForAbort().then(() => ended);
+            // Even a native reader can have an instrumented read or cancel method.
+            // Interrupt the read independently, before inspecting a custom result.
             try {
-                const result = await Promise.race([source.next(), aborted]);
-                if (signal.aborted) {
+                const result = await interruptible(source.next(), ended);
+                if (signal.aborted || result.done) {
                     return ended;
                 }
-                if (result.done) {
-                    closed = true;
-                    return ended;
-                }
-                return { value: result.value, done: false };
-            }
-            catch (error) {
-                if (signal.aborted && (errors_isAbortError(error) || error === signal.reason)) {
-                    return ended;
-                }
-                throw error;
+                ready.value.bytes = result.value;
+                return ready;
             }
             finally {
                 interrupt = undefined;
             }
         },
         async return() {
+            beforeReturn();
             const pending = cancel();
             if (pending && !signal.aborted) {
-                const aborted = waitForAbort();
                 try {
-                    if (!signal.aborted) {
-                        await Promise.race([pending, aborted]);
-                    }
+                    await interruptible(pending, undefined);
                 }
                 finally {
                     interrupt = undefined;
@@ -117187,6 +117237,9 @@ function createAbortableSSESource(body, signal) {
     };
     return {
         iterator,
+        finish() {
+            closed = true;
+        },
         start() {
             signal.addEventListener('abort', abort, { once: true });
             if (signal.aborted) {
@@ -117232,7 +117285,10 @@ function createAbortableSSESource(body, signal) {
  *
  * @yields {ServerSentEvent} Each decoded server-sent event in wire order.
  */
-async function* streaming_iterSSEMessages(response, controller) {
+function streaming_iterSSEMessages(response, controller) {
+    return iterateSSE(response, controller, (event) => event);
+}
+function requireSSEBody(response, controller) {
     if (!response.body) {
         controller.abort();
         // SAFETY: navigator is optional across SDK runtimes; this compatibility branch checks its presence before identifying React Native.
@@ -117242,87 +117298,182 @@ async function* streaming_iterSSEMessages(response, controller) {
         }
         throw new OpenAIError(`Attempted to iterate over a response with no body`);
     }
-    const sseDecoder = new streaming_SSEDecoder();
-    const lineDecoder = new line_LineDecoder();
+    return response.body;
+}
+// Parse a record in the same turn that decodes it. Only parsed streams own the
+// request and treat [DONE] as a sentinel. Raw consumers receive every record.
+async function* iterateSSE(response, controller, project, claim, delivery) {
+    const override = claim?.();
+    if (override) {
+        // Delegation can turn a rejected return value into another pull.
+        for await (const item of override) {
+            yield item;
+        }
+        return;
+    }
+    const sseDecoder = new streaming_SSEDecoder(claim === undefined);
     const { signal } = controller;
-    const source = createAbortableSSESource(response.body, signal);
-    let failed = false;
+    const chunks = createSSEChunkDecoder(signal);
+    let sentinel = false;
+    let completed = false;
+    let yielding = false;
+    function abortIfIncomplete() {
+        if (claim && !sentinel && !completed && !signal.aborted) {
+            controller.abort();
+        }
+    }
+    function atEnd(sse) {
+        sentinel = claim !== undefined && sse.data === '[DONE]';
+        return sentinel;
+    }
+    function deliver(event) {
+        const item = project(event);
+        yielding = true;
+        return item;
+    }
+    function handleError(error) {
+        // Throwing into the outer mapper must reject even for AbortError. Only
+        // cancellation from the transport should end a mapped stream silently.
+        if (delivery === 'mapped' && yielding) {
+            throw error;
+        }
+        if (sentinel) {
+            // Cancellation failed after [DONE]. Preserve the final event and abort the request.
+            if (!signal.aborted) {
+                sseReaderAborts.set(signal, 'done');
+            }
+            controller.abort();
+            return;
+        }
+        if (signal.aborted && error === signal.reason) {
+            return;
+        }
+        const aborted = claim ? isTransportAbortError(error) : signal.aborted && errors_isAbortError(error);
+        if (!aborted) {
+            throw error;
+        }
+        if (claim && !signal.aborted) {
+            sseReaderAborts.set(signal, 'interrupted');
+        }
+    }
     try {
-        source.start();
-        for await (const lines of iterSSELines(source.iterator, lineDecoder, signal)) {
+        const body = requireSSEBody(response, controller);
+        const source = createAbortableSSESource(body, signal, abortIfIncomplete);
+        let failed = false;
+        try {
+            source.start();
+            for await (const read of source.iterator) {
+                for (let lines = chunks.decode(read); lines; lines = chunks.next()) {
+                    if (signal.aborted) {
+                        return;
+                    }
+                    const single = sseDecoder.singleDataEvent(lines);
+                    if (single) {
+                        if (atEnd(single)) {
+                            return;
+                        }
+                        yield deliver(single);
+                        yielding = false;
+                        continue;
+                    }
+                    for (const line of lines) {
+                        if (signal.aborted) {
+                            return;
+                        }
+                        const sse = sseDecoder.decode(line);
+                        if (sse) {
+                            if (atEnd(sse)) {
+                                return;
+                            }
+                            yield deliver(sse);
+                            yielding = false;
+                        }
+                    }
+                }
+            }
             if (signal.aborted) {
                 return;
             }
-            for (const line of lines) {
+            source.finish();
+            // A final blank line delivers a pending event when the server omitted it.
+            for (const line of [...chunks.flush(), '']) {
                 if (signal.aborted) {
                     return;
                 }
                 const sse = sseDecoder.decode(line);
                 if (sse) {
-                    yield sse;
+                    if (atEnd(sse)) {
+                        return;
+                    }
+                    yield deliver(sse);
+                    yielding = false;
                 }
             }
         }
-        if (signal.aborted) {
-            return;
-        }
-        for (const line of lineDecoder.flush()) {
-            if (signal.aborted) {
-                return;
-            }
-            const sse = sseDecoder.decode(line);
-            if (sse) {
-                yield sse;
-            }
-        }
-        // Servers sometimes omit the trailing blank line that normally
-        // terminates the last event. Flush any in-progress event exactly once.
-        if (signal.aborted) {
-            return;
-        }
-        const pending = sseDecoder.flush();
-        if (pending) {
-            yield pending;
-        }
-    }
-    catch (error) {
-        failed = true;
-        if (!signal.aborted || (!errors_isAbortError(error) && error !== signal.reason)) {
+        catch (error) {
+            failed = true;
             throw error;
         }
+        finally {
+            await source.cleanup(failed);
+        }
+        completed = true;
+    }
+    catch (error) {
+        handleError(error);
     }
     finally {
-        await source.cleanup(failed);
+        abortIfIncomplete();
     }
 }
 // A `\r\n\r\n` separator may retain up to three bytes from the previous chunk.
 const DOUBLE_NEWLINE_DELIMITER_MAX_OVERLAP_BYTES = 3;
+function isSingleSSERecord(chunk) {
+    const { length } = chunk;
+    const last = chunk[length - 1];
+    if (last !== 0x0a && last !== 0x0d) {
+        return false;
+    }
+    // Native searches pay off on long lines. Only scan a fresh read this way.
+    // Repeatedly scanning the remaining bytes of a packed read can be quadratic.
+    if (length >= 4096 &&
+        last === 0x0a &&
+        chunk[length - 2] === 0x0a &&
+        chunk.indexOf(0x0a, 0) === length - 2 &&
+        !chunk.includes(0x0d, 0)) {
+        return true;
+    }
+    return line_findDoubleNewlineIndex(chunk) === length;
+}
 const SSE_BUFFER_BYTES = 64 * 1024;
-// Keep temporary views and old backing buffers out of the suspended generator.
 function resizeSSEBuffer(data, start, end, capacity) {
     const next = new Uint8Array(capacity);
     next.set(data.subarray(start, end));
     return next;
 }
-// Decode only one record at a time, even if a chunk contains many events.
-async function* iterSSELines(iterator, decoder, signal) {
+// Split each read lazily so the consumer can stop before decoding the next record.
+function createSSEChunkDecoder(signal) {
+    const decoder = new line_LineDecoder();
     let data = new Uint8Array();
     let dataStart = 0;
     let dataEnd = 0;
     let searchStartIndex = 0;
-    for await (const chunk of iterator) {
-        if (chunk == null) {
-            continue;
+    function decode(read) {
+        const chunk = read.bytes;
+        read.bytes = undefined;
+        if (signal.aborted || chunk == null) {
+            return;
         }
         let binaryChunk;
-        if (chunk instanceof ArrayBuffer) {
-            binaryChunk = new Uint8Array(chunk);
-        }
-        else if (typeof chunk === 'string') {
+        if (typeof chunk === 'string') {
             binaryChunk = bytes_encodeUTF8(chunk);
         }
         else {
-            binaryChunk = chunk;
+            binaryChunk = ArrayBuffer.isView(chunk) ? chunk : new Uint8Array(chunk);
+        }
+        // The caller decodes a complete record synchronously before yielding to the consumer.
+        if (dataStart === dataEnd && isSingleSSERecord(binaryChunk)) {
+            return decoder.decode(binaryChunk);
         }
         if (dataEnd + binaryChunk.length > data.length) {
             const bufferedLength = dataEnd - dataStart;
@@ -117340,37 +117491,74 @@ async function* iterSSELines(iterator, decoder, signal) {
         }
         data.set(binaryChunk, dataEnd);
         dataEnd += binaryChunk.length;
-        let patternIndex;
-        while ((patternIndex = line_findDoubleNewlineIndex(data.subarray(searchStartIndex, dataEnd))) !== -1) {
-            patternIndex += searchStartIndex;
-            if (signal.aborted) {
-                return;
-            }
-            // Leave room to grow and avoid repeatedly moving a large packed tail.
-            const remaining = dataEnd - patternIndex;
-            const shrink = data.length > SSE_BUFFER_BYTES * 2 && remaining <= data.length / 4;
-            // A view is safe only if we retire the buffer before any further writes.
-            const lines = decoder.decode(shrink ? data.subarray(dataStart, patternIndex) : data.slice(dataStart, patternIndex));
-            dataStart = patternIndex;
-            if (shrink) {
-                data = resizeSSEBuffer(data, dataStart, dataEnd, Math.max(SSE_BUFFER_BYTES, remaining * 2));
-                dataStart = 0;
-                dataEnd = remaining;
-            }
-            searchStartIndex = dataStart;
-            yield lines;
+        return next();
+    }
+    function next() {
+        if (signal.aborted) {
+            return;
         }
-        searchStartIndex = Math.max(dataStart, dataEnd - DOUBLE_NEWLINE_DELIMITER_MAX_OVERLAP_BYTES);
+        // Most small fragments contain no line ending. Skip them without creating
+        // a view, leaving a possible delimiter at the end for the next read.
+        while (searchStartIndex < dataEnd) {
+            const byte = data[searchStartIndex];
+            if (byte === 0x0a || byte === 0x0d) {
+                break;
+            }
+            searchStartIndex += 1;
+        }
+        if (searchStartIndex === dataEnd) {
+            return;
+        }
+        const index = line_findDoubleNewlineIndex(data.subarray(searchStartIndex, dataEnd));
+        if (index === -1) {
+            searchStartIndex = Math.max(dataStart, dataEnd - DOUBLE_NEWLINE_DELIMITER_MAX_OVERLAP_BYTES);
+            return;
+        }
+        const end = searchStartIndex + index;
+        // Leave room to grow and avoid repeatedly moving a large packed tail.
+        const remaining = dataEnd - end;
+        const shrink = data.length > SSE_BUFFER_BYTES * 2 && remaining <= data.length / 4;
+        // A view is safe only if we retire the buffer before any further writes.
+        const lines = decoder.decode(shrink ? data.subarray(dataStart, end) : data.slice(dataStart, end));
+        dataStart = end;
+        if (shrink) {
+            data = resizeSSEBuffer(data, dataStart, dataEnd, Math.max(SSE_BUFFER_BYTES, remaining * 2));
+            dataStart = 0;
+            dataEnd = remaining;
+        }
+        searchStartIndex = dataStart;
+        return lines;
     }
-    if (!signal.aborted && dataEnd > dataStart) {
-        yield decoder.decode(data.subarray(dataStart, dataEnd));
-    }
+    return {
+        decode,
+        next,
+        flush() {
+            const trailing = dataEnd > dataStart ? decoder.decode(data.subarray(dataStart, dataEnd)) : [];
+            data = new Uint8Array();
+            return [...trailing, ...decoder.flush()];
+        },
+    };
 }
 class streaming_SSEDecoder {
-    constructor() {
+    constructor(keepRaw) {
         this.event = null;
+        this.keepRaw = keepRaw;
         this.data = [];
         this.chunks = [];
+    }
+    // A complete data-only record needs no field accumulator. A prior comment or
+    // unknown field still belongs to the next raw event, even across blank lines.
+    singleDataEvent(lines) {
+        const [line, end] = lines;
+        if (this.chunks.length ||
+            this.event !== null ||
+            this.data.length ||
+            lines.length !== 2 ||
+            end !== '' ||
+            !line?.startsWith('data:')) {
+            return;
+        }
+        return { event: null, data: line.slice(line[5] === ' ' ? 6 : 5), raw: [line] };
     }
     decode(line) {
         if (line.endsWith('\r')) {
@@ -117391,7 +117579,11 @@ class streaming_SSEDecoder {
             this.chunks = [];
             return sse;
         }
-        this.chunks.push(line);
+        // Parsed consumers never expose raw lines. Do not accumulate keepalives
+        // on a long-lived connection between data events.
+        if (this.keepRaw) {
+            this.chunks.push(line);
+        }
         if (line.startsWith(':')) {
             return null;
         }
@@ -117407,14 +117599,6 @@ class streaming_SSEDecoder {
             this.data.push(value);
         }
         return null;
-    }
-    /**
-     * Emits a pending event at EOF when the stream omitted the trailing blank
-     * line. Returns `null` when no event is in progress so a record that already
-     * ended with a blank line is not delivered twice.
-     */
-    flush() {
-        return this.decode('');
     }
 }
 function streaming_partition(str, delimiter) {
@@ -117508,7 +117692,7 @@ function addRequestID(value, response) {
 //# sourceMappingURL=parse.mjs.map
 ;// ./node_modules/openai/version.mjs
 /** Version of the installed OpenAI SDK package. */
-const openai_version_VERSION = '7.79.0'; // x-release-please-version
+const openai_version_VERSION = '7.80.0'; // x-release-please-version
 //# sourceMappingURL=version.mjs.map
 ;// ./node_modules/openai/internal/detect-platform.mjs
 
@@ -120543,6 +120727,11 @@ const streamingFormFinalizers = new WeakMap();
 const finalizeStreamingFormRequestOptions = (opts) => {
     if (typeof opts.body !== 'object' || opts.body === null) {
         return;
+    }
+    // The client also finalizes JSON stream selection here, after preparation can replace the body.
+    const observe = opts.__metadata?.['observeResponseParser'];
+    if (typeof observe === 'function') {
+        observe(opts.body);
     }
     const finalize = streamingFormFinalizers.get(opts.body);
     if (finalize) {
@@ -123820,6 +124009,7 @@ const parser_partialParse = (input) => parseJSON(input, Allow.ALL ^ Allow.NUM);
 
 //# sourceMappingURL=streaming.mjs.map
 ;// ./node_modules/openai/lib/chat-completions/streaming.mjs
+
 function normalizeChatCompletionChunk(chunk) {
     if (!Array.isArray(chunk?.choices)) {
         // SAFETY: This is an opaque provider record, with no choices to normalize.
@@ -123832,12 +124022,28 @@ function normalizeChatCompletionChunk(chunk) {
     };
 }
 function normalizeChatCompletionStream(stream) {
-    const iterator = stream[Symbol.asyncIterator].bind(stream);
-    stream[Symbol.asyncIterator] = async function* normalizedChunks() {
-        const source = { [Symbol.asyncIterator]: iterator };
-        for await (const chunk of source) {
-            yield normalizeChatCompletionChunk(chunk);
+    const { [Symbol.asyncIterator]: start } = stream;
+    const iterator = start.bind(stream);
+    function fallback() {
+        let active;
+        const getSource = () => (active ?? (active = iterator()));
+        async function* normalizedChunks() {
+            const source = { [Symbol.asyncIterator]: getSource };
+            for await (const chunk of source) {
+                yield normalizeChatCompletionChunk(chunk);
+            }
         }
+        // Share the same custom iterator for normalized reads and direct tee cancellation.
+        const chunks = normalizedChunks();
+        teeSources.set(chunks, getSource);
+        return chunks;
+    }
+    stream[Symbol.asyncIterator] = () => {
+        const mapped = mappedSSEIterators.get(stream);
+        if (!mapped) {
+            return fallback();
+        }
+        return mapped(start, normalizeChatCompletionChunk, fallback);
     };
     // SAFETY: The installed iterator normalizes every wire chunk before exposing it.
     return stream;
@@ -123845,6 +124051,7 @@ function normalizeChatCompletionStream(stream) {
 //# sourceMappingURL=streaming.mjs.map
 ;// ./node_modules/openai/lib/ChatCompletionStream.mjs
 var _ChatCompletionStream_instances, _ChatCompletionStream_params, _ChatCompletionStream_rejectsUnfinishedTurns, _ChatCompletionStream_audioDoneChoiceIndexes, _ChatCompletionStream_choiceEventStates, _ChatCompletionStream_currentChatCompletionSnapshot, _ChatCompletionStream_hasAutoParseableTool, _ChatCompletionStream_partialJSONParseBudget, _ChatCompletionStream_beginRequest, _ChatCompletionStream_getChoiceEventState, _ChatCompletionStream_addChunk, _ChatCompletionStream_emitToolCallDoneEvent, _ChatCompletionStream_emitContentDoneEvents, _ChatCompletionStream_validateStructuredSnapshots, _ChatCompletionStream_endRequest, _ChatCompletionStream_accumulateChatCompletion;
+
 
 
 
@@ -124732,9 +124939,7 @@ class ChatCompletionStream extends AbstractChatCompletionRunner {
         for await (const chunk of stream) {
             __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_addChunk).call(this, chunk);
         }
-        if (stream.controller.signal?.aborted) {
-            throw this._userAbortError();
-        }
+        checkSSEAbort(stream.controller.signal, this.controller.signal, () => this._userAbortError());
         return this._addChatCompletion(__classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_endRequest).call(this));
     }
     async _fromReadableStream(readableStream, options) {
@@ -136888,6 +137093,9 @@ class input_tokens_InputTokens extends resource_APIResource {
 
 
 
+
+
+
 function isTextFormat(value) {
     return isObj(value) && typeof value['type'] === 'string';
 }
@@ -136921,34 +137129,144 @@ function effectiveTextFormat({ body }, parseAs) {
     const format = isObj(text) ? text['format'] : null;
     return parseAs ?? (isTextFormat(format) ? format : null);
 }
-/** Strip local options before sending and resolve the format against the prepared request body. */
+// The text selector already travels from the request serializer to both completion paths.
+// Carry the tool selection on that same per-attempt object without changing its public type.
+const capturedTools = Symbol('response function parsers');
+function hasSerializer(item) {
+    return 'toJSON' in item && typeof item.toJSON === 'function';
+}
+// Project the local history once without reading messages. Keep text separate
+// so unrelated configuration edits cannot invalidate a prepared tool parser.
+function parserHistory({ tools, input, text }) {
+    const changes = [];
+    const formats = [];
+    if (Array.isArray(input)) {
+        for (const [index, original] of input.entries()) {
+            const item = hasSerializer(original) ? original.toJSON(String(index)) : original;
+            if (!item) {
+                continue;
+            }
+            const { type } = item;
+            if (type === 'configuration_update') {
+                const { tools: update, text: format } = item;
+                if (update) {
+                    changes.push({ type, tools: update });
+                }
+                if (format) {
+                    formats.push({ type, text: format });
+                }
+            }
+            else if (type === 'additional_tools' && item.role === 'developer') {
+                changes.push({ type, role: 'developer', tools: item.tools });
+            }
+        }
+    }
+    return { functions: { tools, input: changes }, format: { text, input: formats } };
+}
+function isJSONObjectText(value) {
+    return typeof value === 'string' && value.trimStart().startsWith('{');
+}
+// Signing hooks may send JSON directly. Never consume a request stream or
+// mistake an opaque body for a request that explicitly cleared its tools.
+async function preparedJSON(body) {
+    let raw = body;
+    if (typeof Blob !== 'undefined' && body instanceof Blob) {
+        raw = await body.text();
+    }
+    else if (ArrayBuffer.isView(body)) {
+        raw = decodeUTF8(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+    }
+    else if (body instanceof ArrayBuffer) {
+        raw = decodeUTF8(new Uint8Array(body));
+    }
+    if (!isJSONObjectText(raw)) {
+        return;
+    }
+    const decoded = safeJSON(raw);
+    return isObj(decoded) ? decoded : undefined;
+}
+function toolHistory(body) {
+    return JSON.stringify(parserHistory(body).functions);
+}
+/** Strip local options and capture the parsers selected by each prepared request. */
 function resolveResponseParseOptions(params, options) {
     const parseAs = options && values_hasOwn(options, 'parseAs') ? options.parseAs : undefined;
+    const replay = 'response_id' in params ? parserHistory(params) : undefined;
     // Reject a visible plain-text reset before making the request.
     if (parseAs != null) {
-        effectiveTextFormat({ body: params }, parseAs);
+        effectiveTextFormat({ body: replay?.format ?? params }, parseAs);
     }
     const requestOptions = { ...options };
     delete requestOptions.parseAs;
-    // Undefined means no body was serialized (e.g. a custom stream transport).
-    // Null means this particular request intentionally has no text parser.
+    function select(prepared, functions) {
+        const format = effectiveTextFormat(prepared, parseAs);
+        return {
+            type: format?.type ?? 'text',
+            $brand: format && '$brand' in format ? format.$brand : undefined,
+            $parseRaw: format && '$parseRaw' in format ? format.$parseRaw : undefined,
+            [capturedTools]: functions ?? activeFunctions(isObj(prepared.body) ? prepared.body : {}),
+        };
+    }
+    if (replay) {
+        // A resumed stream has no POST body. Run the same observer over just
+        // the tool history so nested toJSON methods and local parsers both apply.
+        const history = replay.functions;
+        let functions;
+        observeFunctionTools(history, history, (selected) => {
+            functions = selected;
+        });
+        request_options_FallbackEncoder({ body: history, headers: headers_buildHeaders([]) });
+        const format = select({ body: replay.format }, functions);
+        return { getTextFormat: (_prepared) => format, requestOptions };
+    }
+    // A preparation hook can replace input or tools on the original request.
+    // Keep the declarations for matching copies without invoking request getters.
+    const original = {
+        input: Object.getOwnPropertyDescriptor(params, 'input')?.value,
+        tools: Object.getOwnPropertyDescriptor(params, 'tools')?.value,
+    };
     let captured;
+    let serialized;
+    let encoded;
     requestOptions.__metadata = {
         ...options?.__metadata,
-        captureResponseParser(prepared) {
-            const format = effectiveTextFormat(prepared, parseAs);
-            const selector = format === null
-                ? null
-                : {
-                    type: format.type,
-                    $brand: '$brand' in format ? format.$brand : undefined,
-                    $parseRaw: '$parseRaw' in format ? format.$parseRaw : undefined,
-                };
-            captured = selector;
+        observeResponseParser(body) {
+            serialized = undefined;
+            observeFunctionTools(body, original, (functions, declarations) => {
+                serialized = { functions, declarations };
+            });
+        },
+        captureResponseParser(prepared, body) {
+            encoded = body;
+            captured = select(prepared, serialized?.functions ?? activeFunctions(params));
+        },
+        async finalizeResponseParser(body) {
+            // Only decode when the normal serializer was skipped or a hook replaced its output.
+            if (!serialized || body !== encoded) {
+                const wire = await preparedJSON(body);
+                const previous = serialized && wire ? await preparedJSON(encoded) : undefined;
+                if (wire && (!previous || toolHistory(wire) !== toolHistory(previous))) {
+                    if (serialized && previous) {
+                        useEncodedToolFields(serialized.declarations, previous);
+                    }
+                    // Match against what prepareOptions actually sent, including parsers
+                    // it introduced. A later replacement must still select its own parser.
+                    const functions = activeFunctions(wire, serialized?.declarations ?? original);
+                    if (captured) {
+                        captured[capturedTools] = functions;
+                    }
+                    else {
+                        captured = select({ body: params }, functions);
+                    }
+                }
+            }
+            encoded = undefined;
+            serialized = undefined;
         },
     };
     return {
-        getTextFormat: (prepared) => captured === undefined ? effectiveTextFormat(prepared, parseAs) : captured,
+        // Custom transports can skip request serialization.
+        getTextFormat: (prepared) => captured ?? select(prepared),
         requestOptions,
     };
 }
@@ -136997,9 +137315,12 @@ function maybeParseResponse(response, params, format = params && effectiveTextFo
  */
 function parseResponse(response, params, format = effectiveTextFormat({ body: params })) {
     const shouldParse = !response.status || response.status === 'completed';
+    let functions;
     const output = response.output.map((item) => {
         if (item.type === 'function_call') {
-            return shouldParse ? ResponsesParser_parseToolCall(params, item) : { ...item, parsed_arguments: null };
+            return shouldParse
+                ? ResponsesParser_parseToolCall((functions ?? (functions = selectedFunctions(params, format))), item)
+                : { ...item, parsed_arguments: null };
         }
         if (item.type === 'message') {
             const content = item.content.map((content) => {
@@ -137048,11 +137369,14 @@ function ResponsesParser_hasAutoParseableInput(params, format = effectiveTextFor
     if (isParseableResponseFormat(format)) {
         return true;
     }
-    return (Array.isArray(params.tools) &&
-        params.tools.some((tool) => ResponsesParser_isAutoParsableTool(tool) ||
-            (tool.type === 'function' && tool.strict === true) ||
-            (tool.type === 'namespace' &&
-                tool.tools.some((nested) => nested.type === 'function' && (ResponsesParser_isAutoParsableTool(nested) || nested.strict === true)))));
+    for (const scope of selectedFunctions(params, format).values()) {
+        for (const tool of scope.values()) {
+            if (ResponsesParser_isAutoParsableTool(tool) || tool.strict === true) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 /** Copies a Responses API function tool and attaches non-enumerable parser and callback metadata. */
 function makeParseableResponseTool(tool, { parser, callback, }) {
@@ -137078,26 +137402,449 @@ function makeParseableResponseTool(tool, { parser, callback, }) {
 function ResponsesParser_isAutoParsableTool(tool) {
     return tool?.['$brand'] === 'auto-parseable-tool';
 }
-function getInputToolByName(input_tools, name, namespace) {
-    for (const tool of input_tools) {
-        if (namespace == null) {
-            if (tool.type === 'function' && tool.name === name) {
-                return tool;
+const toolLists = new Set(['tools', 'input', 'add', 'remove', 'replace']);
+const toolObjects = new Set(['tools', 'definition', 'reference']);
+function isToolField(key, value) {
+    if (value === null) {
+        return ['strict', 'parameters', 'description', 'allowed_callers', 'output_schema'].includes(key);
+    }
+    if (key === 'parameters' || key === 'output_schema') {
+        return isObj(value);
+    }
+    if (key === 'allowed_callers') {
+        return Array.isArray(value);
+    }
+    if (key === 'strict' || key === 'defer_loading' || key === 'async') {
+        return typeof value === 'boolean';
+    }
+    return ((key === 'type' || key === 'name' || key === 'namespace' || key === 'role' || key === 'description') &&
+        typeof value === 'string');
+}
+// Remember the source of each snapshot. A tool can appear in several places,
+// and the same parser callback can depend on different receivers.
+const originalTool = Symbol('original function tool');
+function parserIdentity(tool) {
+    return ResponsesParser_isAutoParsableTool(tool) ? (tool[originalTool] ?? tool) : undefined;
+}
+// Follow the serializer's values after toJSON. Keep schema references only
+// while checking whether a copied declaration still matches its local parser.
+function observeFunctionTools(body, original, capture) {
+    const request = {};
+    const frames = new WeakMap();
+    let started = false;
+    const stop = observeJSONRequestBody(body, {
+        value(holder, key, value) {
+            if (!started) {
+                started = true;
+                if (isObj(value)) {
+                    frames.set(value, request);
+                }
+                return;
+            }
+            const parent = frames.get(holder);
+            if (!parent) {
+                return;
+            }
+            if (Array.isArray(parent)) {
+                if (isObj(value)) {
+                    const item = {};
+                    frames.set(value, item);
+                    parent.push(item);
+                }
+                return;
+            }
+            if (parent === request && ((key !== 'input' && key !== 'tools') || !Array.isArray(value))) {
+                return;
+            }
+            if (toolLists.has(key) && Array.isArray(value)) {
+                const items = [];
+                frames.set(value, items);
+                parent[key] = items;
+            }
+            else if (toolObjects.has(key) && isObj(value)) {
+                const item = {};
+                frames.set(value, item);
+                parent[key] = item;
+            }
+            else if (isToolField(key, value)) {
+                parent[key] = value;
+                if (key === 'type' && value === 'function') {
+                    Object.assign(parent, { [originalTool]: holder });
+                    if (ResponsesParser_isAutoParsableTool(holder)) {
+                        parent['$brand'] = holder.$brand;
+                        parent['$parseRaw'] = holder.$parseRaw.bind(holder);
+                    }
+                }
+            }
+        },
+        complete() {
+            stop();
+            capture(activeFunctions(request, original), request);
+        },
+    });
+    // Serialization is synchronous. Also detach if it throws or the transport uses an opaque body.
+    queueMicrotask(stop);
+}
+function selectedFunctions(params, format) {
+    return format?.[capturedTools] ?? activeFunctions(params);
+}
+// A spread or structured clone drops the non-enumerable Zod callback. Only
+// recover it from the same declaration, never from another same-name update.
+function localTool(body, ...path) {
+    let source = body;
+    for (const key of path) {
+        if (source == null) {
+            return;
+        }
+        source = Object.getOwnPropertyDescriptor(source, key)?.value;
+    }
+    return isObj(source) ? source : undefined;
+}
+// A hook can insert entries into any tool list. Read stored declarations
+// without running request getters again. References have no local parser.
+function* localDeclarations(tools, wrapped = false) {
+    if (!Array.isArray(tools)) {
+        return;
+    }
+    for (let i = 0; i < tools.length; i += 1) {
+        const tool = wrapped ? localTool(tools, i, 'definition') : localTool(tools, i);
+        const type = tool && Object.getOwnPropertyDescriptor(tool, 'type')?.value;
+        const name = tool && Object.getOwnPropertyDescriptor(tool, 'name')?.value;
+        if (tool && (type === 'function' || type === 'namespace') && isToolField('name', name)) {
+            yield { key: `${type}:${name}`, type, tool };
+        }
+    }
+}
+function uniqueLocalTools(tools) {
+    const locals = new Map();
+    for (const { key, tool } of localDeclarations(tools)) {
+        locals.set(key, locals.has(key) ? undefined : tool);
+    }
+    return locals;
+}
+// A preparation hook may move a declaration between tools and input.
+function functionDeclarations({ tools: topLevel, input }) {
+    const groups = new Map();
+    function add(identity, tool) {
+        const group = groups.get(identity) ?? [];
+        group.push(tool);
+        groups.set(identity, group);
+    }
+    function collect(declarations) {
+        for (const { key, type, tool } of declarations) {
+            if (type === 'function') {
+                add(key, tool);
+                continue;
+            }
+            // A namespace member keeps its validator across description, sibling, and operation edits.
+            const members = Object.getOwnPropertyDescriptor(tool, 'tools')?.value;
+            for (const member of localDeclarations(members)) {
+                add(JSON.stringify([key, member.key]), member.tool);
             }
         }
-        else if (tool.type === 'namespace' && tool.name === namespace) {
-            return tool.tools.find((nested) => nested.type === 'function' && nested.name === name);
+    }
+    for (let i = 0; Array.isArray(input) && i < input.length; i += 1) {
+        const item = localTool(input, i);
+        const tools = item && Object.getOwnPropertyDescriptor(item, 'tools')?.value;
+        if (!item || !tools) {
+            continue;
+        }
+        const type = Object.getOwnPropertyDescriptor(item, 'type')?.value;
+        let operation;
+        if (type === 'configuration_update') {
+            operation = Object.getOwnPropertyDescriptor(tools, 'replace')?.value === undefined ? 'add' : 'replace';
+        }
+        else if (type === 'additional_tools' &&
+            Object.getOwnPropertyDescriptor(item, 'role')?.value === 'developer') {
+            operation = 'developer';
+        }
+        else {
+            continue;
+        }
+        const entries = operation === 'developer' ? tools : Object.getOwnPropertyDescriptor(tools, operation)?.value;
+        collect(localDeclarations(entries, operation !== 'developer'));
+    }
+    const inline = new Set(groups.keys());
+    collect(localDeclarations(topLevel));
+    return { groups, inline };
+}
+// Both views describe the same pre-hook JSON, so each name's occurrences still
+// line up. Keep the observer's local parsers, but never re-run nested serializers.
+function useEncodedToolFields(observed, encoded) {
+    const snapshots = functionDeclarations(encoded).groups;
+    for (const [key, tools] of functionDeclarations(observed).groups) {
+        const group = snapshots.get(key);
+        for (const [index, tool] of tools.entries()) {
+            const snapshot = group?.[index];
+            if (snapshot) {
+                for (const field of ['parameters', 'output_schema', 'allowed_callers']) {
+                    tool[field] = snapshot[field];
+                }
+            }
         }
     }
-    // Hosted discovery exposes a deferred top-level function under its own name.
-    // A declared namespace above owns that identity, even if it has no matching function.
-    if (namespace === name) {
-        return input_tools.find((tool) => tool.type === 'function' && tool.name === name && tool.defer_loading === true);
-    }
-    return undefined;
 }
-function ResponsesParser_parseToolCall(params, toolCall) {
-    const inputTool = getInputToolByName(params.tools ?? [], toolCall.name, toolCall.namespace);
+// Visit each object in the serialized snapshot once. Sort only its own keys,
+// keeping arrays in order and avoiding additional getter or serializer calls.
+function schemaKey(value) {
+    const json = JSON.stringify(value);
+    if (json === undefined) {
+        return json;
+    }
+    return JSON.stringify(JSON.parse(json), (_key, item) => {
+        if (!isObj(item)) {
+            return item;
+        }
+        const keys = Object.keys(item);
+        if (keys.length < 2) {
+            return item;
+        }
+        keys.sort();
+        return Object.fromEntries(keys.map((key) => [key, item[key]]));
+    });
+}
+// Two functions can share a schema but use different local refinements.
+// Compare their declared fields, excluding parser metadata and serializers.
+function declarationKey(tool) {
+    const fields = {};
+    for (const key of [
+        'description',
+        'parameters',
+        'strict',
+        'defer_loading',
+        'async',
+        'allowed_callers',
+        'output_schema',
+    ]) {
+        const value = Object.getOwnPropertyDescriptor(tool, key)?.value;
+        if (isToolField(key, value)) {
+            fields[key] = value;
+        }
+    }
+    return schemaKey(fields);
+}
+function rejectAmbiguousToolCall() {
+    throw new OpenAIError('Ambiguous tool call. Cannot match identical tool definitions to an argument parser. Preserve the original tool objects when preparing the request.');
+}
+function matchDeclarations(declarations, tools) {
+    const matches = new Map();
+    for (const source of declarations) {
+        const id = declarationKey(source);
+        const match = matches.get(id);
+        if (match) {
+            match.count += 1;
+            match.ambiguous || (match.ambiguous = parserIdentity(match.source) !== parserIdentity(source));
+        }
+        else {
+            matches.set(id, { source, count: 1, ambiguous: false, copies: [] });
+        }
+    }
+    for (const tool of tools) {
+        matches.get(declarationKey(tool))?.copies.push(tool);
+    }
+    return matches.values();
+}
+function resolveFunctionParsers(request, original) {
+    if (!original || (!Array.isArray(original.input) && !Array.isArray(request.input))) {
+        return withLocalParser;
+    }
+    const locals = new WeakMap();
+    const sources = functionDeclarations(original);
+    const targets = functionDeclarations(request);
+    // Leave purely top-level tools to the existing unique-name lookup.
+    for (const key of new Set([...sources.inline, ...targets.inline])) {
+        const tools = targets.groups.get(key);
+        const declarations = sources.groups.get(key);
+        if (!tools || !declarations || tools.every(ResponsesParser_isAutoParsableTool)) {
+            continue;
+        }
+        if (declarations.length === 1 && tools.length === 1 && tools[0]) {
+            locals.set(tools[0], declarations[0]);
+            continue;
+        }
+        // An unmatched or intact plain tool must not inherit the previous top-level parser.
+        for (const tool of tools) {
+            locals.set(tool, undefined);
+        }
+        const intact = new Set(declarations);
+        for (const { source, count, ambiguous, copies } of matchDeclarations(declarations, tools)) {
+            // An extra copy could be a new plain definition or a clone of a parsed tool.
+            const reject = ambiguous || (copies.length > count && ResponsesParser_isAutoParsableTool(source));
+            for (const tool of copies) {
+                if (intact.has(tool[originalTool] ?? tool) || ResponsesParser_isAutoParsableTool(tool)) {
+                    continue;
+                }
+                if (reject) {
+                    // Defer the error until the response actually calls this function.
+                    Object.assign(tool, { $brand: 'auto-parseable-tool', $parseRaw: rejectAmbiguousToolCall });
+                }
+                else {
+                    locals.set(tool, source);
+                }
+            }
+        }
+    }
+    return (tool, topLevel) => withLocalParser(tool, locals.has(tool) ? locals.get(tool) : topLevel);
+}
+function withLocalParser(tool, local) {
+    if (ResponsesParser_isAutoParsableTool(tool) || !ResponsesParser_isAutoParsableTool(local) || local.name !== tool.name) {
+        return tool;
+    }
+    // The serializer already read accessors. Only compare locally stored flags.
+    for (const key of ['strict', 'defer_loading']) {
+        const flag = Object.getOwnPropertyDescriptor(local, key);
+        if (!flag?.get && flag?.value !== tool[key]) {
+            return tool;
+        }
+    }
+    if (local.parameters !== tool.parameters && schemaKey(local.parameters) !== schemaKey(tool.parameters)) {
+        return tool;
+    }
+    // Only detached serializer snapshots and decoded JSON have a local source.
+    // Keep a recovered parser on that declaration for subsequent hook edits.
+    return Object.assign(tool, {
+        [originalTool]: local,
+        $brand: local.$brand,
+        $parseRaw: local.$parseRaw.bind(local),
+    });
+}
+// Keep disabled definitions available for later references. Only the active set
+// participates in parsing, and neither map mutates the request or copies branded tools.
+function activeFunctions({ tools, input }, original) {
+    const known = new Map();
+    const active = new Map();
+    const resolveParser = resolveFunctionParsers({ tools, input }, original);
+    // Defer removals until replay ends. Restoring a namespace then only has
+    // to forget its pending removals, even for a large catalog.
+    const removed = new WeakMap();
+    function setFunction(scopes, tool, namespace) {
+        let scope = scopes.get(namespace);
+        if (!scope) {
+            scope = new Map();
+            scopes.set(namespace, scope);
+        }
+        scope.set(tool.name, tool);
+        removed.get(scope)?.delete(tool.name);
+    }
+    function define(tool, local) {
+        if (tool.type === 'function') {
+            const selected = resolveParser(tool, local);
+            setFunction(known, selected);
+            setFunction(active, selected);
+        }
+        else if (tool.type === 'namespace') {
+            const functions = new Map();
+            if (!Array.isArray(tool.tools)) {
+                return;
+            }
+            const members = local && Object.getOwnPropertyDescriptor(local, 'name')?.value === tool.name
+                ? Object.getOwnPropertyDescriptor(local, 'tools')?.value
+                : undefined;
+            const sources = uniqueLocalTools(members);
+            for (const nested of tool.tools) {
+                if (nested.type === 'function' && !functions.has(nested.name)) {
+                    functions.set(nested.name, resolveParser(nested, sources.get(`function:${nested.name}`)));
+                }
+            }
+            known.set(tool.name, functions);
+            active.set(tool.name, functions);
+        }
+    }
+    function remove(refs) {
+        for (const ref of refs ?? []) {
+            if (ref.type === 'function') {
+                const scope = active.get(ref.namespace);
+                if (scope?.has(ref.name)) {
+                    const names = removed.get(scope) ?? new Set();
+                    names.add(ref.name);
+                    removed.set(scope, names);
+                }
+            }
+            if (ref.type === 'namespace') {
+                active.delete(ref.name);
+            }
+        }
+    }
+    function restore(ref) {
+        if (ref.type === 'function') {
+            const tool = known.get(ref.namespace)?.get(ref.name);
+            if (tool) {
+                setFunction(active, tool, ref.namespace);
+            }
+        }
+        else if (ref.type === 'namespace') {
+            const functions = known.get(ref.name);
+            if (functions) {
+                removed.delete(functions);
+                active.set(ref.name, functions);
+            }
+        }
+    }
+    function defineTopLevel() {
+        if (!Array.isArray(tools)) {
+            return;
+        }
+        const locals = uniqueLocalTools(original?.tools);
+        // The first matching declaration wins in the top-level array.
+        for (let i = tools.length - 1; i >= 0; i -= 1) {
+            const tool = tools[i];
+            if (tool?.type === 'function' || tool?.type === 'namespace') {
+                const key = `${tool.type}:${tool.name}`;
+                define(tool, locals.get(key));
+                locals.delete(key);
+            }
+        }
+    }
+    defineTopLevel();
+    if (Array.isArray(input)) {
+        for (const item of input) {
+            if (item.type === 'additional_tools' && item.role === 'developer' && Array.isArray(item.tools)) {
+                for (const tool of item.tools) {
+                    define(tool);
+                }
+                continue;
+            }
+            if (item.type !== 'configuration_update' || !item.tools) {
+                continue;
+            }
+            // JSON omits undefined properties. Only a supplied replacement clears the active set.
+            const update = item.tools;
+            if (update.replace === undefined) {
+                remove(update.remove);
+            }
+            else {
+                active.clear();
+            }
+            const operation = update.replace === undefined ? 'add' : 'replace';
+            for (const entry of update[operation] ?? []) {
+                if ('definition' in entry && entry.definition !== undefined) {
+                    define(entry.definition);
+                }
+                else if ('reference' in entry) {
+                    restore(entry.reference);
+                }
+            }
+        }
+    }
+    for (const scope of active.values()) {
+        for (const name of removed.get(scope) ?? []) {
+            scope.delete(name);
+        }
+    }
+    return active;
+}
+function getInputToolByName(tools, { name, namespace }) {
+    const scope = tools.get(namespace ?? undefined);
+    // Hosted discovery exposes a deferred top-level function under its own name.
+    // A declared namespace owns that identity, even if it has no matching function.
+    if (!scope && namespace === name) {
+        const top = tools.get(undefined)?.get(name);
+        return top?.defer_loading ? top : undefined;
+    }
+    return scope?.get(name);
+}
+function ResponsesParser_parseToolCall(tools, toolCall) {
+    const inputTool = getInputToolByName(tools, toolCall);
     // oxlint-disable-next-line anti-slop/no-known-value-widening -- Parsing replaces the initial null with an arbitrary caller-parser result, so unknown is required.
     let parsedArguments = null;
     if (ResponsesParser_isAutoParsableTool(inputTool)) {
@@ -137116,7 +137863,7 @@ function ResponsesParser_shouldParseToolCall(params, toolCall) {
     if (!params) {
         return false;
     }
-    const inputTool = getInputToolByName(params.tools ?? [], toolCall.name, toolCall.namespace);
+    const inputTool = getInputToolByName(activeFunctions(params), toolCall);
     return ResponsesParser_isAutoParsableTool(inputTool) || inputTool?.strict || false;
 }
 /**
@@ -138476,7 +139223,7 @@ class ResponseStream extends EventStream {
     /** Starts a new response stream or replays an existing response by its identifier. */
     static createResponse(client, params, options) {
         const { getTextFormat, requestOptions } = resolveResponseParseOptions(params, options);
-        const runner = new ResponseStream(Array.isArray(params.tools) ? { tools: params.tools } : {});
+        const runner = new ResponseStream({});
         runner._run(() => runner._createOrRetrieveResponse(client, params, {
             ...requestOptions,
             __metadata: { ...requestOptions?.__metadata, helperMethod: 'stream' },
@@ -138532,9 +139279,7 @@ class ResponseStream extends EventStream {
         for await (const event of stream) {
             __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_addEvent).call(this, event, starting_after, json);
         }
-        if (stream.controller.signal?.aborted) {
-            throw this._userAbortError();
-        }
+        checkSSEAbort(stream.controller.signal, this.controller.signal, () => this._userAbortError());
         return __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_endRequest).call(this, format);
     }
     async _fromReadableStream(readableStream, options) {
@@ -141330,7 +142075,7 @@ function configureProvider(provider) {
 //# sourceMappingURL=provider.mjs.map
 ;// ./node_modules/openai/client.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-var _OpenAI_instances, client_a, _OpenAI_encoder, _OpenAI_x509Authentication, _OpenAI_x509Credential, _OpenAI_x509Fetch, _OpenAI_explicitDataResidency, _OpenAI_failedTokenAcquisitions, _OpenAI_responseAttempts, _OpenAI_sanitizedLoggers, _OpenAI_baseURLOverridden, _OpenAI_normalizeRetries, _OpenAI_isSensitiveLogKey, _OpenAI_sanitizeLogValue, _OpenAI_sanitizeLogger;
+var _OpenAI_instances, client_a, _OpenAI_encoder, _OpenAI_x509Authentication, _OpenAI_x509Credential, _OpenAI_x509Fetch, _OpenAI_explicitDataResidency, _OpenAI_deferredTokenReadyAt, _OpenAI_responseAttempts, _OpenAI_sanitizedLoggers, _OpenAI_baseURLOverridden, _OpenAI_normalizeRetries, _OpenAI_isSensitiveLogKey, _OpenAI_sanitizeLogValue, _OpenAI_sanitizeLogger;
 
 
 
@@ -141440,7 +142185,7 @@ class OpenAI {
         // Preserve an explicit global selection without storing a second routing URL.
         _OpenAI_explicitDataResidency.set(this, false);
         // Bridge the existing auth and transport hooks without exposing telemetry in their arguments.
-        _OpenAI_failedTokenAcquisitions.set(this, void 0);
+        _OpenAI_deferredTokenReadyAt.set(this, void 0);
         _OpenAI_responseAttempts.set(this, new WeakMap());
         this._apiKeyInvocation = 0;
         this._lastCachedAPIKeyInvocation = 0;
@@ -142092,43 +142837,107 @@ class OpenAI {
             }
         }
     }
-    /** Keeps terminal X.509 error-body consumption inside the original logical request deadline. */
-    async readX509ResponseError(response, options, timeout, controller, authentication) {
+    /** Reading the final HTTP error body uses the time left after receiving headers. */
+    async readResponseError(response, options, timeout, controller, monotonicStart, requestSignal) {
+        const authentication = __classPrivateFieldGet(this, _OpenAI_x509Authentication, "f");
         const deadline = new AbortController();
-        const callerSignal = controller.signal;
-        let timedOut = false;
-        const cancel = () => deadline.abort(callerSignal.reason);
-        callerSignal.addEventListener('abort', cancel, { once: true });
-        if (callerSignal.aborted) {
+        // The transport can also be aborted by the SDK's own fetch timeout.
+        const x509Signal = authentication ? controller.signal : undefined;
+        const signals = authentication ? [x509Signal] : [requestSignal, options.signal];
+        const cancel = () => deadline.abort(x509Signal?.reason);
+        x509Signal?.addEventListener('abort', cancel, { once: true });
+        if (x509Signal?.aborted)
             cancel();
-        }
-        try {
-            const remaining = authentication.remainingTimeout(options, timeout);
-            const expiration = authentication.waitForRetry(remaining, deadline.signal).then(() => {
-                throw new error_APIConnectionTimeoutError();
-            });
-            const body = await Promise.race([
-                response.text().catch(() => 'X.509 workload identity API response body could not be read.'),
-                expiration,
-            ]);
-            if (callerSignal.aborted) {
-                throw this._makeUserAbortError(callerSignal);
+        let reader;
+        const readBody = async (expiresAt) => {
+            // Leave reader ownership with instance and subclass text() overrides.
+            let prototype = Object.getPrototypeOf(response);
+            while (prototype &&
+                Object.getOwnPropertyDescriptor(prototype, Symbol.toStringTag)?.value !== 'Response') {
+                prototype = Object.getPrototypeOf(prototype);
             }
+            const text = response.text;
+            if (!prototype || text !== Object.getOwnPropertyDescriptor(prototype, 'text')?.value) {
+                return text.call(response);
+            }
+            const body = response.body;
+            if (!body?.getReader || response.bodyUsed)
+                return text.call(response);
+            // Undici acquires the reader synchronously in text(). Capture it for cancellation while
+            // letting the original response decode or redact its own error. Never change a prototype.
+            const original = Object.getOwnPropertyDescriptor(body, 'getReader');
+            const getReader = body.getReader.bind(body);
+            const capture = (options) => {
+                if (options?.mode === 'byob')
+                    return getReader(options);
+                reader = getReader();
+                const read = reader.read.bind(reader);
+                let chunks = 0;
+                reader.read = async () => {
+                    // Immediately readable chunks can starve both timeout and caller abort timers.
+                    if (++chunks % 256 === 0)
+                        await sleep_sleep(0, deadline.signal);
+                    if (performance.now() >= expiresAt)
+                        throw new error_APIConnectionTimeoutError();
+                    return read();
+                };
+                return reader;
+            };
+            const installed = Reflect.defineProperty(body, 'getReader', {
+                configurable: true,
+                writable: true,
+                value: capture,
+            });
+            try {
+                return text.call(response);
+            }
+            finally {
+                if (installed && body.getReader === capture) {
+                    if (original)
+                        Object.defineProperty(body, 'getReader', original);
+                    else
+                        Reflect.deleteProperty(body, 'getReader');
+                }
+            }
+        };
+        try {
+            const started = performance.now();
+            const remaining = authentication?.remainingTimeout(options, timeout) ?? monotonicStart + timeout - started;
+            if (remaining <= 0)
+                throw new error_APIConnectionTimeoutError();
+            const wait = authentication
+                ? authentication.waitForRetry(remaining, deadline.signal)
+                : sleep_sleep(remaining, deadline.signal, ...signals);
+            const expiresAt = started + remaining;
+            const expiration = wait.then(() => null);
+            // Preserve the HTTP status on read failures, including synchronous throws from custom fetch.
+            const text = readBody(expiresAt).catch((err) => authentication
+                ? 'X.509 workload identity API response body could not be read.'
+                : castToError(err).message);
+            const body = await Promise.race([text, expiration]);
+            // A custom text() can finish past the deadline before the timer gets a turn.
+            if (body === null || performance.now() >= expiresAt)
+                throw new error_APIConnectionTimeoutError();
+            const aborted = signals.find((signal) => signal?.aborted);
+            if (aborted)
+                throw this._makeUserAbortError(aborted);
             return body;
         }
         catch (error) {
-            if (error instanceof error_APIConnectionTimeoutError) {
-                timedOut = !callerSignal.aborted;
+            const aborted = signals.find((signal) => signal?.aborted);
+            if (aborted || error instanceof error_APIConnectionTimeoutError) {
                 controller.abort();
-                void shims_CancelReadableStream(response.body).catch(() => undefined);
+                const cancellation = reader ? reader.cancel() : shims_CancelReadableStream(response.body);
+                void cancellation.catch(() => undefined);
             }
-            if (callerSignal.aborted && !timedOut) {
-                throw this._makeUserAbortError(callerSignal);
+            if (aborted && !(error instanceof error_APIUserAbortError)) {
+                throw this._makeUserAbortError(aborted);
             }
             throw error;
         }
         finally {
-            callerSignal.removeEventListener('abort', cancel);
+            reader?.releaseLock();
+            x509Signal?.removeEventListener('abort', cancel);
             deadline.abort();
         }
     }
@@ -142227,6 +143036,11 @@ class OpenAI {
                 providerAuthTimeout = error;
             }
         }
+        // Request and provider hooks can replace the encoded body on any attempt.
+        const finalizeResponseParser = options.__metadata?.['finalizeResponseParser'];
+        if (typeof finalizeResponseParser === 'function') {
+            await finalizeResponseParser(req.body);
+        }
         x509Authentication?.adoptRequestHeaders(req);
         if (x509Authentication && X509WorkloadIdentityAuth.isStreamingRequestBody(req.body)) {
             hasStreamingBody = true;
@@ -142234,6 +143048,7 @@ class OpenAI {
         /** Not an API request ID, just for correlating local log entries. */
         const requestLogID = 'log_' + ((Math.random() * (1 << 24)) | 0).toString(16).padStart(6, '0');
         const retryLogStr = retryOfRequestLogID === undefined ? '' : `, retryOf: ${retryOfRequestLogID}`;
+        let monotonicStart = providerAuthStartedAt?.monotonicTime ?? performance.now();
         const startTime = x509Authentication?.requestStartedAt(options) ?? providerAuthStartedAt?.wallTime ?? Date.now();
         if (this.logLevel === 'debug') {
             // Summarize serialized strings without reparsing or re-running caller serialization hooks.
@@ -142274,8 +143089,12 @@ class OpenAI {
         finally {
             // A custom dispatch hook can throw before returning a promise. Count that
             // invocation without converting its exception into a retryable rejection.
-            tokenFailed =
-                __classPrivateFieldGet(this, _OpenAI_failedTokenAcquisitions, "f")?.delete(controller) === true && response instanceof globalThis.Error;
+            const tokenReadyAt = __classPrivateFieldGet(this, _OpenAI_deferredTokenReadyAt, "f")?.get(controller);
+            __classPrivateFieldGet(this, _OpenAI_deferredTokenReadyAt, "f")?.delete(controller);
+            tokenFailed = tokenReadyAt === 'failed' && response instanceof globalThis.Error;
+            // Legacy token exchange precedes the transport timer. Providers can explicitly include auth.
+            if (!providerAuthStartedAt && typeof tokenReadyAt === 'number')
+                monotonicStart = tokenReadyAt;
             if (!providerAuthTimeout && !tokenFailed)
                 observer?.sent();
         }
@@ -142440,9 +143259,7 @@ class OpenAI {
             if (this.logLevel === 'info' || this.logLevel === 'debug') {
                 loggerFor(this).info(`${formatResponseInfo(response, originalRequestID)} - ${retryMessage}`);
             }
-            const errText = x509Authentication
-                ? await this.readX509ResponseError(response, options, timeout, controller, x509Authentication)
-                : await response.text().catch((err) => castToError(err).message);
+            const errText = await this.readResponseError(response, options, timeout, controller, monotonicStart, req.signal);
             const errJSON = safeJSON(errText);
             const errMessage = errJSON ? undefined : errText;
             if (this.logLevel === 'debug') {
@@ -142519,12 +143336,14 @@ class OpenAI {
             const headers = init.headers;
             const authHeader = headers.get('Authorization');
             if (authHeader === `Bearer ${WORKLOAD_IDENTITY_API_KEY_PLACEHOLDER}`) {
+                const readyAt = (__classPrivateFieldSet(this, _OpenAI_deferredTokenReadyAt, __classPrivateFieldGet(this, _OpenAI_deferredTokenReadyAt, "f") ?? new WeakMap(), "f"));
                 try {
                     const token = await this._workloadIdentityAuth.getToken();
                     headers.set('Authorization', `Bearer ${token}`);
+                    readyAt.set(controller, performance.now());
                 }
                 catch (error) {
-                    (__classPrivateFieldSet(this, _OpenAI_failedTokenAcquisitions, __classPrivateFieldGet(this, _OpenAI_failedTokenAcquisitions, "f") ?? new WeakSet(), "f")).add(controller);
+                    readyAt.set(controller, 'failed');
                     throw error;
                 }
             }
@@ -142845,7 +143664,7 @@ class OpenAI {
         // Capture the local response parser after serialization and before dispatch.
         const captureResponseParser = options.__metadata?.['captureResponseParser'];
         if (typeof captureResponseParser === 'function') {
-            captureResponseParser(options);
+            captureResponseParser(options, body);
         }
         // Choose the parser from the encoded payload. Opaque bodies retain the
         // caller's parser choice; JSON and multipart fields reflect serialization.
@@ -143019,7 +143838,7 @@ class OpenAI {
         }
     }
 }
-client_a = OpenAI, _OpenAI_encoder = new WeakMap(), _OpenAI_x509Authentication = new WeakMap(), _OpenAI_x509Credential = new WeakMap(), _OpenAI_x509Fetch = new WeakMap(), _OpenAI_explicitDataResidency = new WeakMap(), _OpenAI_failedTokenAcquisitions = new WeakMap(), _OpenAI_responseAttempts = new WeakMap(), _OpenAI_instances = new WeakSet(), _OpenAI_baseURLOverridden = function _OpenAI_baseURLOverridden() {
+client_a = OpenAI, _OpenAI_encoder = new WeakMap(), _OpenAI_x509Authentication = new WeakMap(), _OpenAI_x509Credential = new WeakMap(), _OpenAI_x509Fetch = new WeakMap(), _OpenAI_explicitDataResidency = new WeakMap(), _OpenAI_deferredTokenReadyAt = new WeakMap(), _OpenAI_responseAttempts = new WeakMap(), _OpenAI_instances = new WeakSet(), _OpenAI_baseURLOverridden = function _OpenAI_baseURLOverridden() {
     return (__classPrivateFieldGet(this, _OpenAI_explicitDataResidency, "f") ||
         this._provider !== undefined ||
         this.baseURL !== 'https://api.openai.com/v1');
