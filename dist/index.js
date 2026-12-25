@@ -117692,7 +117692,7 @@ function addRequestID(value, response) {
 //# sourceMappingURL=parse.mjs.map
 ;// ./node_modules/openai/version.mjs
 /** Version of the installed OpenAI SDK package. */
-const openai_version_VERSION = '7.80.0'; // x-release-please-version
+const openai_version_VERSION = '7.81.0'; // x-release-please-version
 //# sourceMappingURL=version.mjs.map
 ;// ./node_modules/openai/internal/detect-platform.mjs
 
@@ -126922,6 +126922,7 @@ class TextWatermarking extends resource_APIResource {
 ;// ./node_modules/openai/resources/admin/organization/usage.mjs
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 
+const QueryArrayGlobals = globalThis;
 class Usage extends resource_APIResource {
     /**
      * Get audio speeches usage details for the organization.
@@ -127007,6 +127008,16 @@ class Usage extends resource_APIResource {
      * ```
      */
     costs(query, options) {
+        query = query && { ...query };
+        let queryArraySnapshot = query?.['model_families'];
+        if (QueryArrayGlobals.Array.isArray(queryArraySnapshot)) {
+            queryArraySnapshot = [...queryArraySnapshot];
+            if (queryArraySnapshot.length < 1) {
+                throw new QueryArrayGlobals.RangeError('model_families must contain at least 1 item(s)');
+            }
+            if (query)
+                QueryArrayGlobals.Object.assign(query, { ['model_families']: queryArraySnapshot });
+        }
         return this._client.get('/organization/costs', Promise.resolve(options).then((options) => ({
             query,
             ...options,
@@ -136455,7 +136466,7 @@ class Images extends resource_APIResource {
         return this._client.post('/images/variations', Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     edit(body, options) {
-        return this._client.post('/images/edits', Promise.resolve(options).then((options) => uploads_multipartFormRequestOptions(images_withBodyFinalization(((requestOptions) => {
+        return this._client.post('/images/edits', Promise.resolve(options).then((options) => uploads_maybeMultipartFormRequestOptions(images_withBodyFinalization(((requestOptions) => {
             const omitNulls = (value, paths) => {
                 if (value === null || typeof value !== 'object' || Array.isArray(value))
                     return value;
@@ -136484,7 +136495,7 @@ class Images extends resource_APIResource {
             stream: body.stream ?? false,
             __metadata: { ...options?.__metadata, ...(body.model == null ? {} : { model: body.model }) },
             __security: { bearerAuth: true },
-        }), { streamFromBody: true }), this._client)));
+        }), { streamFromBody: true, finalizeMultipart: true }), this._client)));
     }
     generate(body, options) {
         return this._client.post('/images/generations', Promise.resolve(options).then((options) => images_withBodyFinalization({ body, ...options, stream: body.stream ?? false, __security: { bearerAuth: true } }, { streamFromBody: true })));
