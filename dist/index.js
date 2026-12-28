@@ -115797,6 +115797,10 @@ let uuid_uuid4 = function () {
 };
 //# sourceMappingURL=uuid.mjs.map
 ;// ./node_modules/openai/internal/errors.mjs
+// JSON parsers can include credentials or model output in the original error and its cause.
+function redactedSyntaxError(message) {
+    return new SyntaxError(message);
+}
 function errors_isAbortError(err) {
     return (typeof err === 'object' &&
         err !== null &&
@@ -116893,7 +116897,7 @@ class streaming_Stream {
             catch {
                 logger.error(`Could not parse message into JSON:`);
                 logger.error(`From chunk:`);
-                throw new SyntaxError('Error reading response: malformed server-sent event JSON.');
+                throw redactedSyntaxError('Error reading response: malformed server-sent event JSON.');
             }
             if (streamMode === 'legacy') {
                 if (sse.event?.startsWith('thread.')) {
@@ -116998,7 +117002,7 @@ class streaming_Stream {
                         }
                         catch (error) {
                             if (error instanceof SyntaxError) {
-                                throw new SyntaxError('Error reading response: malformed newline-delimited JSON.');
+                                throw redactedSyntaxError('Error reading response: malformed newline-delimited JSON.');
                             }
                             throw error;
                         }
@@ -117692,7 +117696,7 @@ function addRequestID(value, response) {
 //# sourceMappingURL=parse.mjs.map
 ;// ./node_modules/openai/version.mjs
 /** Version of the installed OpenAI SDK package. */
-const openai_version_VERSION = '7.81.0'; // x-release-please-version
+const openai_version_VERSION = '7.82.1'; // x-release-please-version
 //# sourceMappingURL=version.mjs.map
 ;// ./node_modules/openai/internal/detect-platform.mjs
 
@@ -121269,6 +121273,7 @@ class completions_messages_Messages extends resource_APIResource {
 ;// ./node_modules/openai/lib/parser.mjs
 /* unused harmony import specifier */ var parser_OpenAIError;
 
+
 /** Returns whether an optional chat completion tool contains a function-tool definition. */
 function isChatCompletionFunctionTool(tool) {
     return tool !== undefined && 'function' in tool && tool.function !== undefined;
@@ -121358,7 +121363,7 @@ function parseResponseFormatContent(format, content) {
     }
     catch (error) {
         if (error instanceof SyntaxError) {
-            throw new SyntaxError('Error reading response: invalid structured output JSON.');
+            throw redactedSyntaxError('Error reading response: invalid structured output JSON.');
         }
         throw error;
     }
